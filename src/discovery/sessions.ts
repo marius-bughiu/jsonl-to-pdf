@@ -126,19 +126,25 @@ export async function listSessions(opts?: {
   }
   out.sort((a, b) => b.modifiedAt.getTime() - a.modifiedAt.getTime());
   if (opts?.withTitles) {
-    await Promise.all(
-      out.map(async (s) => {
-        try {
-          const t = await deriveTitle(s.filePath, opts.redactTitles);
-          s.title = t.title;
-          s.firstUserMessage = t.firstUserMessage;
-        } catch {
-          // ignore unreadable
-        }
-      }),
-    );
+    await loadSessionTitles(out, opts.redactTitles);
   }
   return out;
+}
+
+const TITLE_CONCURRENCY = 8;
+
+/** Enrich only the supplied summaries, preserving their metadata order. */
+export async function loadSessionTitles(sessions: SessionSummary[], redactTitles = false) {
+  for (let i = 0; i < sessions.length; i += TITLE_CONCURRENCY) {
+    const batch = sessions.slice(i, i + TITLE_CONCURRENCY);
+    await Promise.all(batch.map(async (session) => {
+      try {
+        Object.assign(session, await deriveTitle(session.filePath, redactTitles));
+      } catch {
+        // Keep the ID fallback when a file disappears or cannot be read.
+      }
+    }));
+  }
 }
 
 export { deriveTitle };

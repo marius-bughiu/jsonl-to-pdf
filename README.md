@@ -11,6 +11,7 @@ Every conversation you have with Claude Code lives as a `.jsonl` file deep insid
 ```
 $ jsonl-to-pdf
 ◆ Project   C:\S\my-app
+◆ Filter by title or ID (Enter for all)   billing
 ◆ Session   Refactor the billing module to use Stripe webhooks  · 2h ago · 412KB
 ◆ Include sub-agent conversations? › Yes
 
@@ -65,6 +66,10 @@ jsonl-to-pdf convert session.jsonl -o - | lp
 # list every Claude Code session on this machine
 jsonl-to-pdf list
 ```
+
+The picker lists projects from file metadata and reads titles only for the project you choose. Press Enter to see all its sessions, newest first, or type part of a title or session ID. Matching ignores case. If nothing matches, you can try again without rereading the files.
+
+Identical rows include an ID suffix. With `--redact`, the picker hides what you type and matches against masked titles and IDs. If two IDs look the same after masking, the picker numbers the choices.
 
 ### Review a text-only excerpt before sharing
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { execFile, spawnSync } from "node:child_process";
+import { link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { inflateSync } from "node:zlib";
 import { writeExport } from "../src/commands/output.js";
+import { encodeProjectDir } from "../src/discovery/paths.js";
 
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
@@ -217,6 +218,103 @@ test("list rejects conversion flags and preserves JSON, titles and option termin
   assert.equal(JSON.parse(titled.stdout.toString())[0].title, "Same title");
   const plain = await convert("list", "--json", "--", "--titles", "--redact", "--help");
   assert.equal(JSON.parse(plain.stdout.toString())[0].title, undefined);
+});
+
+async function terminal(dir: string, keys: string[], args: string[], status = 0) {
+  const preload = fileURLToPath(new URL("./picker-terminal.cjs", import.meta.url));
+  const result = spawnSync(process.execPath, ["--require", preload, "--import", loader, cli, ...args], {
+    cwd: dir, encoding: "utf8", timeout: 30000,
+    env: { ...process.env, HOME: dir, USERPROFILE: dir, CLAUDE_CONFIG_DIR: join(dir, ".claude"),
+      TERM: "xterm-256color", NO_COLOR: "1", PICKER_KEYS: JSON.stringify(keys) },
+  });
+  assert.ifError(result.error);
+  assert.equal(result.status, status);
+  const stats: {
+    prompts: { frame: string; reads: number }[];
+    paths: string[]; peak: number; reads: number;
+  } = JSON.parse(await readFile(join(dir, "terminal.json"), "utf8"));
+  return { ...stats, stdout: result.stdout, stderr: result.stderr };
+}
+
+async function addSession(project: string, id: string, title: string, marker: string, time: number) {
+  const file = join(project, id + ".jsonl");
+  await writeFile(file, [
+    { type: "ai-title", aiTitle: title },
+    { type: "user", sessionId: id, message: { role: "user", content: marker } },
+  ].map((line) => JSON.stringify(line)).join("\n") + "\n");
+  await utimes(file, time, time);
+}
+
+const pick = ["--no-subagents", "--redact", "-o", "selected.pdf"];
+
+test("picker opens only the chosen project, filters without rereading and exports each duplicate", async (t) => {
+  const { dir } = await fixture(t);
+  const projects = [0, 1, 2].map((n) => join(dir, ".claude", "projects", encodeProjectDir(join(dir, "Demo" + n))));
+  for (const [n, project] of projects.entries()) {
+    await mkdir(project, { recursive: true });
+    for (let i = 0; i < 24; i++) {
+      const id = String(i).padStart(3, "0");
+      const title = i < 2 ? "Daily review" : i === 2 ? "Invoice followup" : "Topic " + id;
+      await addSession(project, "sample" + id, title, "MARKER--P" + n + "-J" + id,
+        1700000000 - n * 100 - (i < 2 ? 0 : 25 - i));
+    }
+  }
+  const plain = await terminal(dir, [], ["list", "--json"]);
+  const titled = await terminal(dir, [], ["list", "--titles", "--json"]);
+  assert.equal(plain.reads, 0);
+  assert.equal(titled.paths.length, 72);
+  assert.deepEqual(JSON.parse(titled.stdout).map(({ title, ...rest }) => {
+    assert.ok(title);
+    return rest;
+  }), JSON.parse(plain.stdout));
+
+  assert.equal((await terminal(dir, ["\x03"], pick, 130)).reads, 0);
+  const retry = await terminal(dir, ["\x1b[B\r", "MARKER\r", "iNvOiCe\r", "\x03"], pick, 130);
+  assert.deepEqual(retry.prompts.map((p) => p.reads), [0, 24, 24, 24]);
+  assert.equal(retry.paths.length, 24);
+  assert.ok(retry.paths.every((path) => path.startsWith(projects[1])));
+  assert.ok(retry.peak <= 8);
+  assert.match(retry.stdout, /No matches/);
+  assert.match(retry.prompts[3].frame, /Invoice followup/);
+  assert.equal(retry.prompts[3].frame.match(/[●○]/g)?.length, 1);
+  const cancelFilter = await terminal(dir, ["\r", "\x03"], pick, 130);
+  assert.equal(cancelFilter.reads, 24);
+  const byId = await terminal(dir, ["\r", "PlE023\r", "\x03"], pick, 130);
+  assert.match(byId.prompts[2].frame, /Topic 023/);
+  assert.doesNotMatch(byId.prompts[2].frame, /Daily review/);
+
+  for (const [i, arrow] of ["", "\x1b[B"].entries()) {
+    const pdf = i + ".pdf";
+    const flags = i ? ["--redact"] : [];
+    const result = await terminal(dir, ["\r", "\r", arrow + "\r"], [...flags, "--no-subagents", "-o", pdf]);
+    assert.doesNotMatch(result.stdout, /undefined/);
+    assert.match(result.prompts[2].frame, /Daily review.*sample000.*\n.*Daily review.*sample001.*\n.*Topic 023/);
+    assert.deepEqual(pageText(await readFile(join(dir, pdf))).match(/MARKER--P\d-J\d{3}/g), ["MARKER--P0-J00" + i]);
+  }
+});
+
+test("picker searches masked labels, distinguishes identical masks and keeps read errors private", async (t) => {
+  const { dir } = await fixture(t);
+  const project = join(dir, ".claude", "projects", encodeProjectDir(join(dir, "Demo")));
+  await mkdir(project, { recursive: true });
+  const token = "ghp_" + "Synthetic".repeat(3);
+  const titleToken = "ghp_" + "Example".repeat(4);
+  for (const i of [0, 1]) {
+    await addSession(project, token + i, "Report " + titleToken + i, "PRIVATE" + i, 1700000000);
+  }
+  await addSession(project, token + "-unreadable", "Hidden", "HIDDEN", 1699999999);
+  const result = await terminal(dir, ["\r", token + "\r", titleToken + "\r", "report\r", "\x1b[B\r"], pick);
+  assert.equal(result.stdout.match(/No matches/g)?.length, 2);
+  assert.doesNotMatch(result.stdout + result.stderr, /ghp_|Synthetic|Example|PRIVATE/);
+  const rows = result.prompts[4].frame.split("\n").filter((line) => line.includes("Report"));
+  assert.equal(rows.length, 2);
+  assert.match(rows[0], /Report \[redacted:github-token\]/);
+  assert.notEqual(rows[0].slice(5), rows[1].slice(5));
+  assert.deepEqual(pageText(await readFile(join(dir, "selected.pdf"))).match(/PRIVATE\d/g), ["PRIVATE1"]);
+
+  const failed = await terminal(dir, ["\r", "unreadable\r", "\r"], [...pick, "--agent", "claude-code"], 4);
+  assert.match(failed.stderr, /Could not read the selected session/);
+  assert.doesNotMatch(failed.stdout + failed.stderr, /ghp_|Synthetic|Hidden|HIDDEN/);
 });
 
 test("output aliases, inline values and option-like filenames keep their meaning", async (t) => {
