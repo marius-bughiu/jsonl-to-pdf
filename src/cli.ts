@@ -26,10 +26,11 @@ for (let i = 1; i < argv.length && argv[i] !== "--"; i++) {
   }
 }
 
+const version = "1.0.3";
 const main = defineCommand({
   meta: {
     name: "jsonl-to-pdf",
-    version: "1.0.3",
+    version,
     description:
       "Turn AI coding-agent sessions (Claude Code today, more soon) into shareable PDFs.",
   },
@@ -81,7 +82,11 @@ async function run() {
 
   // runMain scans even positional arguments after "--" for help.
   if (helpFlags.some((flag) => before.includes(flag))) return runMain(main, { rawArgs: before });
-  if (versionFlags.some((flag) => before.includes(flag))) return runMain(main, { rawArgs: ["--version"] });
+  if (versionFlags.some((flag) => before.includes(flag))) {
+    // The help renderer prefixes version output with "[log]" in CI.
+    process.stdout.write(version + "\n");
+    return;
+  }
   await runCommand(main, { rawArgs: argv });
 }
 
