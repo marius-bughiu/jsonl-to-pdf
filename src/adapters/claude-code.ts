@@ -40,6 +40,7 @@ interface ClaudeLine {
   timestamp?: string;
   isSidechain?: boolean;
   isMeta?: boolean;
+  isCompactSummary?: boolean;
   cwd?: string;
   sessionId?: string;
   gitBranch?: string;
@@ -104,9 +105,10 @@ async function loadClaudeCode(
     }
   }
 
-  const includeSubagents = opts.includeSubagents ?? true;
-  const includeThinking = opts.includeThinking ?? true;
-  const doRedact = opts.redact ?? false;
+  const review = opts.review === true;
+  const includeSubagents = !review && (opts.includeSubagents ?? true);
+  const includeThinking = !review && (opts.includeThinking ?? true);
+  const doRedact = review || opts.redact;
   const scrub = (s: string) => doRedact && typeof s === "string" ? redact(s) : s;
 
   const sessionId = basename(filePath, ".jsonl");
@@ -172,6 +174,12 @@ async function loadClaudeCode(
     if (line.error) skipped("malformedLines", line.lineNumber);
     if (line.value === null) continue;
     const v = line.value;
+
+    // A message-shaped payload on a system, metadata or child record isn't dialogue.
+    if (review && (
+      (v.type !== "user" && v.type !== "assistant") || v.message?.role !== v.type ||
+      v.isMeta || v.isSidechain || v.agentId || v.isCompactSummary
+    )) continue;
 
     if (!cwd && v.cwd) cwd = scrub(v.cwd);
     if (!gitBranch && v.gitBranch) gitBranch = scrub(v.gitBranch);
@@ -241,6 +249,7 @@ async function loadClaudeCode(
               state.filteredThinking = true;
             }
           } else if (cb?.type === "tool_use") {
+            if (review) continue;
             const id = scrub(cb.id ?? "");
             const name = scrub(cb.name ?? "tool");
             const input = doRedact ? redactDeep(cb.input) : cb.input;
@@ -264,6 +273,7 @@ async function loadClaudeCode(
               }
             }
           } else if (cb?.type === "image" && cb.source?.data) {
+            if (review) continue;
             blocks.push({
               kind: "attachment",
               mime: scrub(cb.source.media_type ?? "image/png"),
@@ -289,6 +299,8 @@ async function loadClaudeCode(
       if (Array.isArray(msg.content)) {
         for (const cb of msg.content) {
           if (cb?.type === "tool_result") {
+            // A sibling text block still belongs to the user in an excerpt.
+            if (review) continue;
             isToolResult = true;
             const out = stringifyToolResult(cb.content);
             blocks.push({
@@ -304,6 +316,7 @@ async function loadClaudeCode(
               if (!firstUserText && !v.isSidechain) firstUserText = text;
             }
           } else if (cb?.type === "image" && cb.source?.data) {
+            if (review) continue;
             blocks.push({
               kind: "attachment",
               mime: scrub(cb.source.media_type ?? "image/png"),
@@ -337,6 +350,17 @@ async function loadClaudeCode(
       role: "system",
       blocks: unmatchedSubagents,
     });
+  }
+
+  if (review) {
+    // Construct new turns so no IDs, timestamps or future metadata reach PDFKit.
+    const dialogue: Turn[] = [];
+    for (const { role, blocks } of turns) {
+      if (role !== "user" && role !== "assistant") continue;
+      const text = blocks.filter((block) => block.kind === "text");
+      if (text.length) dialogue.push({ role, blocks: text });
+    }
+    return { id: "review", title: "Conversation excerpt", turns: dialogue };
   }
 
   const title =

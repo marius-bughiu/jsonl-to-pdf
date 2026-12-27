@@ -30,7 +30,7 @@ export async function renderToPdf(
     bufferPages: false,
     info: {
       Title: conv.title ?? conv.id,
-      Author: `jsonl-to-pdf (${conv.agent})`,
+      Author: conv.agent ? `jsonl-to-pdf (${conv.agent})` : "jsonl-to-pdf",
       Producer: "jsonl-to-pdf",
       Creator: "jsonl-to-pdf",
       CreationDate: new Date(Number.isFinite(endedAt) ? endedAt : 0),

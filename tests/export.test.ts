@@ -37,14 +37,21 @@ function assertPdf(bytes: Buffer) {
   assert.match(bytes.subarray(-16).toString(), /%%EOF\s*$/);
 }
 
-// These one-page ASCII fixtures use PDFKit's built-in fonts. Join the hex
-// text runs in the compressed page stream, including splits for kerning.
+// Follow the ASCII fixtures' page streams, skipping any embedded image data.
+// Join PDFKit's hex text runs, including splits for kerning.
 function pageText(pdf: Buffer) {
   assertPdf(pdf);
-  const stream = pdf.toString("latin1").match(/\nstream\n([\s\S]*?)\nendstream/);
-  assert.ok(stream);
-  const page = inflateSync(Buffer.from(stream[1], "latin1")).toString();
-  return Array.from(page.matchAll(/<([0-9a-f]+)>/gi), (m) => Buffer.from(m[1], "hex").toString()).join("");
+  const raw = pdf.toString("latin1");
+  const refs = Array.from(raw.matchAll(/\/Contents (\d+) 0 R/g));
+  assert.ok(refs.length);
+  return refs.map(([, id]) => {
+    const start = raw.indexOf(`\n${id} 0 obj\n`);
+    assert.ok(start >= 0);
+    const stream = raw.slice(start).match(/\nstream\n([\s\S]*?)\nendstream/);
+    assert.ok(stream);
+    const page = inflateSync(Buffer.from(stream[1], "latin1")).toString();
+    return Array.from(page.matchAll(/<([0-9a-f]+)>/gi), (m) => Buffer.from(m[1], "hex").toString()).join("");
+  }).join("");
 }
 
 function message(role: string, content: unknown) {
@@ -230,7 +237,10 @@ test("output aliases, inline values and option-like filenames keep their meaning
 test("help and version never start discovery or conversion", async (t) => {
   const { dir, convert } = await fixture(t);
   for (const option of ["-h", "--help"]) {
-    assert.match((await convert(option)).stdout.toString(), /COMMANDS/);
+    const help = (await convert(option)).stdout.toString();
+    assert.match(help, /COMMANDS/);
+    assert.match(help, /review.*Create a text-only PDF excerpt/);
+    assert.match((await convert("review", option)).stdout.toString(), /--output.*required/);
     assert.match((await convert("convert", option)).stdout.toString(), /--output/);
     assert.match((await convert("list", option)).stdout.toString(), /--titles/);
   }
@@ -372,4 +382,142 @@ test("an invalid session timestamp cannot truncate an otherwise usable PDF", asy
   }));
   await convert("bad-time.jsonl", "-o", "result.pdf");
   assertPdf(await readFile(join(dir, "result.pdf")));
+});
+
+// PDFKit writes these ASCII document properties as indirect string objects.
+function property(pdf: Buffer, name: string) {
+  const raw = pdf.toString("latin1");
+  const ref = raw.match(new RegExp(`/${name} (\\d+) 0 R`));
+  assert.ok(ref);
+  const object = raw.match(new RegExp(`\n${ref[1]} 0 obj\n\\((.*)\\)\nendobj`));
+  assert.ok(object);
+  return object[1];
+}
+
+test("review keeps only masked parent dialogue in order, even alongside tools and images", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const questionKey = "ghp_" + "SyntheticQuestion".repeat(2);
+  const answerKey = "Bearer " + "SyntheticAnswer".repeat(2);
+  // Generated solid green 16 x 10 PNG.
+  const data = "iVBORw0KGgoAAAANSUhEUgAAABAAAAAKCAIAAAAy3EnLAAAAGklEQVR4nGOUW5jAQApgIkk1w6gG4gDtgxUAOAIBM3mxhpYAAAAASUVORK5CYII=";
+  const text = (value: string) => ({ type: "text", text: value });
+  const file = "FILEMARK.jsonl";
+  await writeFile(join(dir, file), [
+    { type: "ai-title", aiTitle: "TITLEMARK" },
+    { type: "user", sessionId: "SESSIONMARK", cwd: "/CWDMARK", gitBranch: "BRANCHMARK",
+      uuid: "UUIDMARK", timestamp: "2042-06-02T03:04:05Z",
+      message: { role: "user", content: [
+        text("Question " + questionKey),
+        { type: "image", source: { type: "base64", media_type: "image/png", data } },
+      ] } },
+    { type: "assistant", message: { role: "assistant", model: "MODELMARK", content: [
+      { type: "thinking", thinking: "THINKMARK" },
+      { type: "tool_use", id: "CALLMARK", name: "TOOLMARK", input: { command: "INPUTMARK" } },
+      text("Checking"),
+    ] } },
+    { type: "user", message: { role: "user", content: [
+      { type: "tool_result", tool_use_id: "CALLMARK", content: [text("RESULTMARK")] },
+      text("Followup"),
+    ] } },
+    { type: "attachment", attachment: { type: "file", content: "ATTACHMARK" } },
+    { type: "permission-mode", permissionMode: "PERMISSIONMARK" },
+    { type: "system", message: { role: "user", content: "SYSTEMMARK" } },
+    { type: "user", isMeta: true, message: { role: "user", content: "METAMARK" } },
+    { type: "user", isCompactSummary: true, message: { role: "user", content: "SUMMARYMARK" } },
+    { type: "assistant", isSidechain: true, message: { role: "assistant", content: "SIDEMARK" } },
+    { type: "assistant", agentId: "AGENTMARK", message: { role: "assistant", content: "AGENTTEXTMARK" } },
+    { type: "assistant", message: { role: "assistant", content: "Answer " + answerKey } },
+  ].map((line) => JSON.stringify(line)).join("\n"));
+  const sub = join(dir, "FILEMARK", "subagents");
+  await mkdir(sub, { recursive: true });
+  await writeFile(join(sub, "child.jsonl"), message("assistant", "CHILDMARK") + "\n{CHILDBADMARK");
+  await writeFile(join(sub, "child.meta.json"), JSON.stringify({ description: "DESCMARK" }));
+
+  const { stdout, stderr } = await convert("review", file, "-o", "chosen.pdf");
+  assert.equal(stdout.length, 0);
+  assert.match(stderr.toString(), /text.*filename.*before sharing/);
+  assert.doesNotMatch(stderr.toString(), /Incomplete import|MARK|Question|Answer|ghp_|Bearer/);
+  const pdf = await readFile(join(dir, "chosen.pdf"));
+  assert.equal(pageText(pdf), "Conversation excerptturns: 4USERQuestion [redacted:github-token]" +
+    "ASSISTANTCheckingUSERFollowupASSISTANTAnswer [redacted:bearer]");
+  assert.equal(property(pdf, "Title"), "Conversation excerpt");
+  assert.equal(property(pdf, "Author"), "jsonl-to-pdf");
+  assert.equal(property(pdf, "CreationDate"), "D:19700101000000Z");
+  assert.doesNotMatch(pdf.toString("latin1"), /MARK|ghp_|Bearer|\/Subtype\s*\/Image/);
+
+  // No title, different file and only the intended text: even the PDF bytes should match.
+  await writeFile(join(dir, "clean.jsonl"), [
+    message("user", "Question [redacted:github-token]"), message("assistant", "Checking"),
+    message("user", "Followup"), message("assistant", "Answer [redacted:bearer]"),
+  ].join("\n"));
+  await convert("review", "clean.jsonl", "--output=clean.pdf");
+  assert.ok(pdf.equals(await readFile(join(dir, "clean.pdf"))));
+
+  const full = await convert("convert", file, "-o", "-");
+  assert.match(full.stderr.toString(), /sub-agent 1 line 2/);
+  assert.equal(property(full.stdout, "Title"), "TITLEMARK");
+  assert.equal(property(full.stdout, "CreationDate"), "D:20420602030405Z");
+  assert.match(full.stdout.toString("latin1"), /\/Subtype\s*\/Image/);
+  const original = pageText(full.stdout);
+  for (const marker of ["TITLEMARK", "CWDMARK", "BRANCHMARK", "MODELMARK", "THINKMARK", "TOOLMARK",
+    "INPUTMARK", "RESULTMARK", "ATTACHMARK", "CHILDMARK", "DESCMARK", questionKey, answerKey]) {
+    assert.ok(original.includes(marker), marker);
+  }
+});
+
+test("review reports lost input without disclosing lines, and rejects an empty excerpt", async (t) => {
+  const { dir, convert } = await fixture(t);
+  await writeFile(join(dir, "--help"), [
+    message("user", "Question"), "{BROKENMARK",
+    message("assistant", [{ type: "unknown", text: "UNKNOWNMARK" }, { type: "text", text: "Answer" }]),
+  ].join("\n"));
+  const { stderr } = await convert("review", "--output", "partial.pdf", "--", "--help");
+  assert.match(stderr.toString(), /1 malformed line and 1 unsupported block \(line 2, line 3\)/);
+  assert.doesNotMatch(stderr.toString(), /MARK|Question|Answer/);
+  const text = pageText(await readFile(join(dir, "partial.pdf")));
+  assert.match(text, /Incomplete import.*Conversation excerpt.*USERQuestionASSISTANTAnswer/);
+  assert.doesNotMatch(text, /MARK/);
+
+  await writeFile(join(dir, "EMPTYMARK.jsonl"), [
+    message("user", "  "), message("assistant", [{ type: "thinking", thinking: "THINKMARK" }]),
+    message("user", [{ type: "tool_result", content: "RESULTMARK" }]), "{TRUNCATEDMARK",
+  ].join("\n"));
+  await assert.rejects(convert("review", "EMPTYMARK.jsonl", "-o", "empty.pdf"),
+    (error: Error & { code: number; stdout: Buffer; stderr: Buffer }) => {
+      assert.equal(error.code, 4);
+      assert.equal(error.stdout.length, 0);
+      assert.match(error.stderr.toString(), /1 malformed line \(line 4\).*\nNo user or assistant text/);
+      assert.doesNotMatch(error.stderr.toString(), /MARK/);
+      return true;
+    });
+  assert.deepEqual((await readdir(dir)).sort(), ["--help", "EMPTYMARK.jsonl", "first.jsonl", "partial.pdf", "second.jsonl"]);
+});
+
+test("review requires one explicit input and one new file without fallback or path disclosure", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const file = "SOURCEMARK.jsonl";
+  const source = await readFile(join(dir, "first.jsonl"));
+  await writeFile(join(dir, file), source);
+  await link(join(dir, file), join(dir, "ALIASMARK.pdf"));
+  await writeFile(join(dir, "KEEPMARK.pdf"), "original");
+  const before = await readdir(dir);
+  for (const args of [
+    ["review"], ["review", "-o", "out.pdf"], ["review", file], ["review", file, "-o", "-"],
+    ["review", file, "--output="], ["review", file, "--output=-"],
+    ["review", file, "second.jsonl", "-o", "out.pdf"],
+    ["review", file, "-o", "out.pdf", "--output=other.pdf"],
+    ["review", file, "--current", "-o", "out.pdf"], ["review", file, "--no-redact", "-o", "out.pdf"],
+    ["convert", file, "--review", "-o", "out.pdf"],
+    ["review", file, "-o", file], ["review", file, "-o", "ALIASMARK.pdf"], ["review", file, "-o", "KEEPMARK.pdf"],
+  ]) {
+    await assert.rejects(convert(...args), (error: Error & { code: number; stdout: Buffer; stderr: Buffer }) => {
+      assert.equal(error.code, 2);
+      assert.equal(error.stdout.length, 0);
+      assert.doesNotMatch(error.stderr.toString(), /MARK|Same title/);
+      return true;
+    }, args.join(" "));
+  }
+  assert.deepEqual(await readFile(join(dir, file)), source);
+  assert.equal(await readFile(join(dir, "KEEPMARK.pdf"), "utf8"), "original");
+  assert.deepEqual((await readdir(dir)).sort(), before.sort());
 });

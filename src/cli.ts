@@ -2,10 +2,11 @@
 import { defineCommand, runCommand, runMain, type ArgsDef } from "citty";
 import { convertCommand } from "./commands/convert.js";
 import { listCommand } from "./commands/list.js";
+import { reviewCommand } from "./commands/review.js";
 import { ExitCode, fail } from "./utils/exit.js";
 import { log } from "./utils/log.js";
 
-const subCommands = { convert: convertCommand, list: listCommand };
+const subCommands = { convert: convertCommand, review: reviewCommand, list: listCommand };
 const helpFlags = ["--help", "-h"];
 const versionFlags = ["--version", "-v"];
 
@@ -58,10 +59,12 @@ function optionTypes(definitions: ArgsDef) {
 async function run() {
   const end = argv.indexOf("--");
   const before = end === -1 ? argv : argv.slice(0, end);
-  const name = before.find((arg) => !arg.startsWith("-")) === "list" ? "list" : "convert";
+  const command = before.find((arg) => !arg.startsWith("-"));
+  const name = command === "list" || command === "review" ? command : "convert";
   const { args } = subCommands[name];
   const definitions = typeof args === "function" ? args() : args;
   const options = optionTypes((await definitions) ?? {});
+  let outputSeen = false;
   for (const [i, arg] of before.entries()) {
     if (!arg.startsWith("-") || rootArgs.has(arg)) continue;
     // citty treats everything after --no- (including any '=') as the name.
@@ -69,6 +72,11 @@ async function run() {
     const type = options.get(key);
     if (!type) {
       fail(ExitCode.BadArgs, `Unknown option. Run jsonl-to-pdf ${name} --help for supported options.`);
+    }
+    // citty can silently pick one value when both output aliases are used.
+    if (name === "review" && (key === "-o" || key === "--output")) {
+      if (outputSeen) fail(ExitCode.BadArgs, "Specify exactly one review output path.");
+      outputSeen = true;
     }
     const inline = arg.includes("=");
     // Do not let a missing output path send a private export to another file.
@@ -92,6 +100,7 @@ async function run() {
 
 run().catch((err: unknown) => {
   if (err instanceof Error) {
+    if ("code" in err && err.code === "EARG") fail(ExitCode.BadArgs, err.message);
     log.error(err.message);
     if (process.env.DEBUG) process.stderr.write(`${err.stack}\n`);
   } else {

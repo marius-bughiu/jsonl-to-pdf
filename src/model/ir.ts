@@ -33,7 +33,7 @@ export interface ImportLoss {
 export interface NormalizedConversation {
   id: string;
   title?: string;
-  agent: string;
+  agent?: string;
   cwd?: string;
   gitBranch?: string;
   model?: string;
