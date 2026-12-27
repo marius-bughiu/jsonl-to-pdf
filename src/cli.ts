@@ -21,11 +21,12 @@ if (argv.length === 0 || !rootArgs.has(argv[0])) {
   argv.unshift("convert");
 }
 
-// citty treats a standalone dash after a string option as another flag.
-// Preserve the documented stdout destination without touching positional arguments.
+// citty treats a standalone dash as a flag. Keep literal paths after "--".
 for (let i = 1; i < argv.length && argv[i] !== "--"; i++) {
   if ((argv[i] === "-o" || argv[i] === "--output") && argv[i + 1] === "-") {
     argv.splice(i, 2, "--output=-");
+  } else if (argv[0] === "convert" && argv[i] === "-") {
+    argv[i] = "--stdin";
   }
 }
 

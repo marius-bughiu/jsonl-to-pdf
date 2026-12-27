@@ -4,6 +4,8 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { Readable } from "node:stream";
+import { StreamInput } from "../src/parser/jsonl-stream.js";
 import { claudeCodeAdapter } from "../src/adapters/claude-code.js";
 import { deriveTitle } from "../src/discovery/sessions.js";
 
@@ -12,6 +14,33 @@ const fixturePath = join(here, "fixtures", "simple", "session.jsonl");
 
 test("claude-code adapter detects fixture", async () => {
   assert.equal(await claudeCodeAdapter.detect(fixturePath), true);
+});
+
+test("a complete Claude message must fit inside the byte probe", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "j2pdf-probe-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "copied.log");
+  const row = JSON.stringify({
+    type: "assistant", sessionId: "demo", message: { role: "assistant", content: "Ș" },
+  });
+  const padded = " ".repeat(256 * 1024 - Buffer.byteLength(row) - 1) + row;
+  await writeFile(file, padded + "\n");
+  assert.equal(await claudeCodeAdapter.detect(file), true);
+  // A cut just after the closing brace would look valid if parsed as EOF.
+  await writeFile(file, " " + padded + "PRIVATE\n" + row);
+  assert.equal(await claudeCodeAdapter.detect(file), false);
+});
+
+test("split CRLF and UTF-8 survive detection, including an unterminated final record", async () => {
+  const row = JSON.stringify({
+    type: "assistant", sessionId: "demo", message: { role: "assistant", content: "Ș" },
+  });
+  const bytes = Buffer.from("\r\n".repeat(79) + row);
+  const input = new StreamInput(Readable.from(Array.from(bytes, (b) => Buffer.from([b]))));
+  assert.equal(await claudeCodeAdapter.detect(input), true);
+  const conv = await claudeCodeAdapter.load(input);
+  assert.equal(conv.turns.length, 1);
+  assert.deepEqual(conv.turns[0].blocks, [{ kind: "text", text: "Ș" }]);
 });
 
 test("claude-code adapter loads turns and metadata", async () => {

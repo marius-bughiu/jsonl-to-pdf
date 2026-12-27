@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { readJsonlLines } from "../parser/jsonl-stream.js";
+import { probeJsonl, readJsonlLines, type JsonlInput } from "../parser/jsonl-stream.js";
 import type { Block, ImportLoss, NormalizedConversation, Turn } from "../model/ir.js";
 import { redact, redactDeep } from "../utils/redact.js";
 import type { Adapter, AdapterOptions } from "./types.js";
@@ -53,32 +53,24 @@ interface ClaudeLine {
 
 export const claudeCodeAdapter: Adapter = {
   id: "claude-code",
-  async detect(filePath: string): Promise<boolean> {
+  async detect(input): Promise<boolean> {
     try {
-      for await (const line of readJsonlLines<ClaudeLine>(filePath)) {
-        if (line.value === null) continue;
-        const v = line.value;
-        if (v.sessionId && (v.type === "user" || v.type === "assistant")) {
-          return true;
-        }
+      for await (const v of probeJsonl<ClaudeLine>(input)) {
         if (
-          v.type === "permission-mode" ||
-          v.type === "ai-title" ||
-          v.type === "attachment"
-        ) {
-          return true;
-        }
-        // If we read 5 lines without a hit, give up.
-        if (line.lineNumber >= 5) return false;
+          typeof v.sessionId === "string" && v.sessionId.trim() &&
+          (v.type === "user" || v.type === "assistant") &&
+          v.message?.role === v.type &&
+          (typeof v.message.content === "string" || Array.isArray(v.message.content))
+        ) return true;
       }
     } catch {
       return false;
     }
     return false;
   },
-  async load(filePath, opts = {}): Promise<NormalizedConversation> {
+  async load(input, opts = {}): Promise<NormalizedConversation> {
     const state: LoadState = { files: 0 };
-    const conv = await loadClaudeCode(filePath, opts, state);
+    const conv = await loadClaudeCode(input, opts, state);
     return { ...conv, importLoss: state.loss, filteredThinking: state.filteredThinking };
   },
 };
@@ -90,7 +82,7 @@ interface LoadState {
 }
 
 async function loadClaudeCode(
-  filePath: string,
+  input: JsonlInput,
   opts: AdapterOptions,
   state: LoadState,
 ): Promise<NormalizedConversation> {
@@ -111,10 +103,9 @@ async function loadClaudeCode(
   const doRedact = review || opts.redact;
   const scrub = (s: string) => doRedact && typeof s === "string" ? redact(s) : s;
 
-  const sessionId = basename(filePath, ".jsonl");
+  const sessionId = typeof input === "string" ? basename(input, ".jsonl") : "stdin";
   const displayId = scrub(sessionId);
-  const projectDir = dirname(filePath);
-  const subagentsDir = join(projectDir, sessionId, "subagents");
+  const subagentsDir = typeof input === "string" ? join(dirname(input), sessionId, "subagents") : undefined;
 
   const turns: Turn[] = [];
   let cwd: string | undefined;
@@ -131,7 +122,7 @@ async function loadClaudeCode(
   // meta.json against tool_use input.description. If we can't match, queue
   // them for an appendix-style trailing turn.
   const unmatchedSubagents: Block[] = [];
-  if (includeSubagents && existsSync(subagentsDir)) {
+  if (includeSubagents && subagentsDir && existsSync(subagentsDir)) {
     const subagentEntries = await readdir(subagentsDir).catch(() => [] as string[]);
     const jsonls = subagentEntries.filter((f) => f.endsWith(".jsonl"));
     for (const f of jsonls) {
@@ -170,7 +161,7 @@ async function loadClaudeCode(
   // Walk lines and build turns. We do NOT try to reconstruct the parentUuid
   // tree — Claude Code already writes lines in chronological/reply order, so
   // appending in order produces the correct narrative.
-  for await (const line of readJsonlLines<ClaudeLine>(filePath)) {
+  for await (const line of readJsonlLines<ClaudeLine>(input)) {
     if (line.error) skipped("malformedLines", line.lineNumber);
     if (line.value === null) continue;
     const v = line.value;
