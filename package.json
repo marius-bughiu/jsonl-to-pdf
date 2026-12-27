@@ -42,6 +42,8 @@
   },
   "dependencies": {
     "@clack/prompts": "^0.7.0",
+    "@expo-google-fonts/pt-mono": "0.4.1",
+    "@expo-google-fonts/pt-sans": "0.4.1",
     "citty": "^0.1.6",
     "pdfkit": "^0.15.0",
     "picocolors": "^1.0.1"

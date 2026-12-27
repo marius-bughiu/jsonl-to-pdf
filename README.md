@@ -97,6 +97,12 @@ jsonl-to-pdf review demo.jsonl -o excerpt.pdf
 
 **Read the remaining text and check the filename before sharing.** Messages can quote tool output, paths, personal details or secrets that masking misses. Skipped malformed lines or unsupported blocks produce an **Incomplete import** warning. If no review text survives, the command exits with code 4 and writes nothing.
 
+### Languages in exported PDFs
+
+On **main**, `convert` and `review` embed subsets of PT Sans and PT Mono for common Latin Extended and Cyrillic text. Rendering works offline after npm installation. npm 1.0.3 can garble these characters without warning.
+
+If a character cannot be displayed and copied reliably, the page shows **◊** in its place. This includes CJK text, most emoji and some symbols. The CLI warns once per affected PDF on stderr without quoting the text. Check the original before sharing if you see that warning. Full exports can still include the original title in PDF properties and the filename. `review` keeps the neutral **Conversation excerpt** title.
+
 ### Conversion flags
 
 **npm 1.0.3** can replace existing files. With `-o -` it writes a PDF to disk and prints its path. It can ignore `--no-thinking` and `--no-subagents`, and `--redact` can leave sensitive text in titles, metadata and filenames.
@@ -209,3 +215,5 @@ PRs welcome. Adapter contributions especially welcome — see `src/adapters/clau
 ## License
 
 MIT — see [LICENSE](./LICENSE).
+
+[PT Sans](https://github.com/google/fonts/blob/main/ofl/ptsans/OFL.txt) and [PT Mono](https://github.com/google/fonts/blob/main/ofl/ptmono/OFL.txt) are © 2010 and 2011 ParaType Ltd., respectively. The SIL Open Font License 1.1 permits PDF embedding and redistribution with software. Keep each font’s copyright and license notice when redistributing the fonts. The `@expo-google-fonts/pt-sans` and `@expo-google-fonts/pt-mono` packages include these notices in `LICENSE_FONT`. Together at version 0.4.1 they add about 1.16 MB to the download and 1.75 MB unpacked.

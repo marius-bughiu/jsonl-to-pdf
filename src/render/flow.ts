@@ -1,10 +1,11 @@
 import type PDFDocument from "pdfkit";
+import { fonts, printableText } from "./fonts.js";
 import type { Theme } from "./theme.js";
 
 export type Doc = InstanceType<typeof PDFDocument>;
 
 export interface TextStyle {
-  font: "body" | "bodyBold" | "bodyItalic" | "mono" | "monoBold";
+  font: keyof typeof fonts;
   size: number;
   color: string;
   /** Background fill behind text lines. */
@@ -24,16 +25,8 @@ export interface Box {
   paddingY: number;
 }
 
-const FONT_KEYS: Record<TextStyle["font"], string> = {
-  body: "body",
-  bodyBold: "bodyBold",
-  bodyItalic: "bodyItalic",
-  mono: "mono",
-  monoBold: "monoBold",
-};
-
 function setFont(doc: Doc, style: TextStyle): void {
-  doc.font(FONT_KEYS[style.font]).fontSize(style.size).fillColor(style.color);
+  doc.font(fonts[style.font]).fontSize(style.size).fillColor(style.color);
 }
 
 function lineHeight(style: TextStyle): number {
@@ -52,67 +45,57 @@ export function contentWidth(theme: Theme): number {
   return theme.page.width - theme.page.margin * 2;
 }
 
-/** Soft-wrap a string at word boundaries to fit `maxWidth` (in points). */
-function wrapProse(doc: Doc, text: string, style: TextStyle, maxWidth: number): string[] {
-  setFont(doc, style);
-  const out: string[] = [];
-  // Preserve explicit newlines as paragraph breaks; within each, soft-wrap.
-  for (const para of text.split(/\r?\n/)) {
-    if (para.length === 0) {
-      out.push("");
-      continue;
+// Find each hard break without caching the layout of every prefix of a long
+// token in PDFKit. Keep an accented letter and its remaining marks together.
+function hardWrap(doc: Doc, text: string, maxWidth: number): string[] {
+  const chars = text.match(/\P{M}\p{M}*|\p{M}+/gu) ?? [];
+  const lines: string[] = [];
+  for (let start = 0; start < chars.length;) {
+    const prefix = (end: number) => chars.slice(start, end).join("");
+    let low = start + 1;
+    let high = Math.min(start + 64, chars.length);
+    while (high < chars.length && doc.widthOfString(prefix(high)) <= maxWidth) {
+      low = high;
+      high = Math.min(high + (high - start), chars.length);
     }
-    const words = para.split(/(\s+)/); // keep whitespace tokens
-    let line = "";
-    for (const w of words) {
-      const candidate = line + w;
-      if (doc.widthOfString(candidate) <= maxWidth) {
-        line = candidate;
-      } else {
-        if (line.trim().length > 0) out.push(line);
-        // If a single token is itself longer than maxWidth, hard-break it.
-        if (doc.widthOfString(w) > maxWidth) {
-          let chunk = "";
-          for (const ch of w) {
-            if (doc.widthOfString(chunk + ch) > maxWidth) {
-              if (chunk) out.push(chunk);
-              chunk = ch;
-            } else {
-              chunk += ch;
-            }
-          }
-          line = chunk;
-        } else {
-          line = w.replace(/^\s+/, "");
-        }
-      }
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (doc.widthOfString(prefix(mid)) <= maxWidth) low = mid;
+      else high = mid - 1;
     }
-    if (line.trim().length > 0) out.push(line);
+    lines.push(prefix(low));
+    start = low;
   }
-  return out;
+  return lines;
 }
 
-/** Wrap monospace code preserving whitespace. */
-function wrapCode(doc: Doc, text: string, style: TextStyle, maxWidth: number): string[] {
-  setFont(doc, style);
+/** Wrap prose at word boundaries and code at the last character that fits. */
+function wrap(doc: Doc, text: string, maxWidth: number, code: boolean): string[] {
   const out: string[] = [];
-  for (const lineRaw of text.split(/\r?\n/)) {
-    const expanded = lineRaw.replace(/\t/g, "    ");
-    if (doc.widthOfString(expanded) <= maxWidth) {
-      out.push(expanded);
+  for (const para of printableText(doc, text).split("\n")) {
+    if (!para || doc.widthOfString(para) <= maxWidth) {
+      out.push(para);
       continue;
     }
-    // Char-level break for long code lines.
-    let chunk = "";
-    for (const ch of expanded) {
-      if (doc.widthOfString(chunk + ch) > maxWidth) {
-        out.push(chunk);
-        chunk = ch;
-      } else {
-        chunk += ch;
+    if (code) {
+      for (const line of hardWrap(doc, para, maxWidth)) out.push(line);
+      continue;
+    }
+    let line = "";
+    for (const word of para.split(/(\s+)/)) {
+      if (doc.widthOfString(line + word) <= maxWidth) {
+        line += word;
+        continue;
+      }
+      if (line.trim()) out.push(line);
+      line = word.trimStart();
+      if (doc.widthOfString(line) > maxWidth) {
+        const chunks = hardWrap(doc, line, maxWidth);
+        line = chunks.pop()!;
+        for (const chunk of chunks) out.push(chunk);
       }
     }
-    if (chunk.length > 0) out.push(chunk);
+    if (line.trim()) out.push(line);
   }
   return out;
 }
@@ -143,7 +126,7 @@ function drawLines(
   let i = 0;
   while (i < lines.length) {
     // How many lines fit on the current page?
-    const available = pageBottom(doc, theme) - (doc.y + box.paddingY);
+    const available = pageBottom(doc, theme) - doc.y - box.paddingY * 2;
     const fit = Math.max(1, Math.floor(available / lh));
     const slice = lines.slice(i, i + fit);
     const blockH = slice.length * lh + box.paddingY * 2;
@@ -168,7 +151,8 @@ function drawLines(
     setFont(doc, style);
     let y = startY + box.paddingY;
     for (const line of slice) {
-      doc.text(line, textX, y, { lineBreak: false, width: box.width - box.paddingX * 2 - indent - ruleW });
+      // Passing width would enable PDFKit’s own wrapper even with lineBreak disabled.
+      doc.text(line, textX, y, { lineBreak: false });
       y += lh;
     }
     doc.y = startY + blockH;
@@ -187,7 +171,8 @@ export function flowProse(
   text: string,
 ): void {
   const innerWidth = box.width - box.paddingX * 2 - (style.textIndent ?? 0) - (style.leftRuleWidth ?? 0);
-  const lines = wrapProse(doc, text, style, innerWidth);
+  setFont(doc, style);
+  const lines = wrap(doc, text, innerWidth, false);
   drawLines(doc, theme, box, style, lines);
 }
 
@@ -199,7 +184,8 @@ export function flowCode(
   text: string,
 ): void {
   const innerWidth = box.width - box.paddingX * 2 - (style.textIndent ?? 0) - (style.leftRuleWidth ?? 0);
-  const lines = wrapCode(doc, text, style, innerWidth);
+  setFont(doc, style);
+  const lines = wrap(doc, text, innerWidth, true);
   drawLines(doc, theme, box, style, lines);
 }
 

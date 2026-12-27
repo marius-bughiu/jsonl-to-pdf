@@ -38,26 +38,125 @@ function assertPdf(bytes: Buffer) {
   assert.match(bytes.subarray(-16).toString(), /%%EOF\s*$/);
 }
 
-// Follow the ASCII fixtures' page streams, skipping any embedded image data.
-// Join PDFKit's hex text runs, including splits for kerning.
-function pageText(pdf: Buffer) {
+// Follow PDFKit's page streams (not images or document properties). Each
+// embedded font maps its own subset IDs to UTF-16BE through a ToUnicode CMap.
+function pageLines(pdf: Buffer) {
   assertPdf(pdf);
   const raw = pdf.toString("latin1");
-  const refs = Array.from(raw.matchAll(/\/Contents (\d+) 0 R/g));
-  assert.ok(refs.length);
-  return refs.map(([, id]) => {
+  function object(id: string) {
     const start = raw.indexOf(`\n${id} 0 obj\n`);
     assert.ok(start >= 0);
-    const stream = raw.slice(start).match(/\nstream\n([\s\S]*?)\nendstream/);
-    assert.ok(stream);
-    const page = inflateSync(Buffer.from(stream[1], "latin1")).toString();
-    return Array.from(page.matchAll(/<([0-9a-f]+)>/gi), (m) => Buffer.from(m[1], "hex").toString()).join("");
-  }).join("");
+    return raw.slice(start, raw.indexOf("\nendobj", start));
+  }
+  function stream(id: string) {
+    const data = object(id).match(/\nstream\n([\s\S]*?)\nendstream/);
+    assert.ok(data);
+    return inflateSync(Buffer.from(data[1], "latin1")).toString();
+  }
+
+  const fonts = new Map<string, string[]>();
+  for (const [, name, id] of raw.matchAll(/\/(F\d+) (\d+) 0 R/g)) {
+    const ref = object(id).match(/\/ToUnicode (\d+) 0 R/);
+    assert.ok(ref);
+    const ranges = stream(ref[1]).matchAll(/<\w+> <\w+> \[(.*?)\]/g);
+    fonts.set(name, Array.from(ranges).flatMap(([, range]) =>
+      Array.from(range.matchAll(/<([\da-f ]+)>/gi), ([, hex]) =>
+        Buffer.from(hex.replaceAll(" ", ""), "hex").swap16().toString("utf16le"))));
+  }
+
+  const pages = Array.from(raw.matchAll(/\/Contents (\d+) 0 R/g));
+  assert.ok(pages.length);
+  return pages.flatMap(([, id]) =>
+    Array.from(stream(id).matchAll(/\/(F\d+) [\d.]+ Tf([\s\S]*?)ET/g), ([, name, line]) => {
+      const map = fonts.get(name);
+      assert.ok(map);
+      // Kerning can split one line across many hex strings.
+      return Array.from(line.matchAll(/<([\da-f]+)>/gi), ([, hex]) =>
+        hex.replace(/[\da-f]{4}/gi, (code) => {
+          const value = map[parseInt(code, 16)];
+          assert.ok(value && value !== "\0", "unmapped glyph");
+          return value;
+        })).join("");
+    }));
+}
+
+function pageText(pdf: Buffer) {
+  return pageLines(pdf).join("");
 }
 
 function message(role: string, content: unknown) {
   return JSON.stringify({ type: role, sessionId: "synthetic", message: { role, content } });
 }
+
+test("light, dark and review preserve selectable multilingual text and report missing glyphs once", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const wrapped = "București Привет ".repeat(7).trim();
+  await writeFile(join(dir, "lang.jsonl"), [
+    JSON.stringify({ type: "ai-title", aiTitle: "București 東京" }),
+    message("user", "ASCII start\ncafé\nBucurești\nПривет\n東京\n✅\nASCII end\n" + wrapped),
+    message("assistant", [{ type: "text", text: "Mulțumesc\nСпасибо\n完了\n" + "🚀".repeat(200) }]),
+  ].join("\n"));
+  for (const mode of ["light", "dark", "review"]) {
+    const review = mode === "review";
+    const flags = mode === "dark" ? ["--dark"] : [];
+    const { stdout, stderr } = await convert(review ? "review" : "convert", "lang.jsonl",
+      ...flags, "-o", review ? "excerpt.pdf" : "-");
+    const log = stderr.toString();
+    const warnings = log.split("\n").filter((line) => line.includes("Unsupported characters"));
+    assert.equal(warnings.length, 1);
+    assert.ok(warnings[0].length < 100);
+    assert.doesNotMatch(log, /București|東京|Привет|✅|完了|🚀|ASCII|Mulțumesc|Спасибо|café/);
+    const pdf = review ? await readFile(join(dir, "excerpt.pdf")) : stdout;
+    const lines = pageLines(pdf);
+    assert.equal(lines[0], review ? "Conversation excerpt" : "București ◊◊");
+    if (review) assert.equal(property(pdf, "Title"), "Conversation excerpt");
+    assert.deepEqual(lines.slice(2).map((line) => line.trimEnd()), [
+      "USER", "ASCII start", "café", "București", "Привет", "◊◊", "◊", "ASCII end",
+      "București Привет ".repeat(6).trim(), "București Привет",
+      "ASSISTANT", "Mulțumesc", "Спасибо", "◊◊", "◊".repeat(93), "◊".repeat(93), "◊".repeat(14),
+    ]);
+  }
+});
+
+test("embedded faces wrap long words and tool output, and review ignores private glyphs", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const token = "ghp_" + "SyntheticQuestion".repeat(2);
+  const input = [
+    JSON.stringify({ type: "ai-title", aiTitle: "Łódź · Київ" }),
+    message("user", "Bucures\u0326ti " + token + "\n" + "Ж".repeat(65)),
+    message("assistant", [
+      { type: "thinking", thinking: "Děkuji Дякую" },
+      { type: "tool_use", name: "Bash", input: { command: "Привіт ȘȚ" } },
+    ]),
+    message("user", [{ type: "tool_result", content: "Щ".repeat(90) }]),
+  ];
+  await writeFile(join(dir, "lang.jsonl"), input.join("\n"));
+  const full = await convert("lang.jsonl", "--redact", "-o", "-");
+  assert.doesNotMatch(full.stderr.toString(), /Unsupported characters|SyntheticQuestion/);
+  const lines = pageLines(full.stdout);
+  assert.equal(lines[0], "Łódź · Київ");
+  assert.deepEqual(lines.slice(3, 6), ["București [redacted:github-token]", "Ж".repeat(58), "Ж".repeat(7)]);
+  assert.match(lines.join(""), /Děkuji ДякуюTool: Bash.*Привіт ȘȚ/);
+  assert.deepEqual(lines.slice(-3), ["Result", "Щ".repeat(83), "Щ".repeat(7)]);
+
+  await writeFile(join(dir, "private.jsonl"), input.join("\n").replaceAll(/Łódź|Děkuji|Bash|Щ/g, "秘"));
+  const { stderr } = await convert("review", "private.jsonl", "-o", "clean.pdf");
+  assert.doesNotMatch(stderr.toString(), /Unsupported characters|SyntheticQuestion|秘/);
+  const pdf = await readFile(join(dir, "clean.pdf"));
+  assert.equal(property(pdf, "Title"), "Conversation excerpt");
+  assert.equal(pageText(pdf), "Conversation excerptturns: 1USERBucurești [redacted:github-token]" + "Ж".repeat(65));
+});
+
+test("generated filenames stay off stderr when the message contains unsupported text", async (t) => {
+  const { dir, convert } = await fixture(t);
+  await writeFile(join(dir, "lang.jsonl"), message("user", "PRIVATEMARK 東京 file \u00ad"));
+  const { stdout, stderr } = await convert("lang.jsonl");
+  const path = stdout.toString().trim();
+  assert.match(basename(path), /PRIVATEMARK/);
+  assert.doesNotMatch(stderr.toString(), /PRIVATEMARK|東京/);
+  assert.equal(stderr.toString().match(/Unsupported characters/g)?.length, 1);
+  assert.equal(pageLines(await readFile(path)).at(-1), "PRIVATEMARK ◊◊ file ◊");
+});
 
 test("partial imports warn before rendering and mark the PDF without losing valid turns", async (t) => {
   const { dir, convert } = await fixture(t);
