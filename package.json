@@ -32,7 +32,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/post-build.mjs",
     "dev": "tsx src/cli.ts",
-    "test": "tsx --test tests/adapter.test.ts tests/paths.test.ts tests/redact.test.ts tests/export.test.ts",
+    "test": "tsx --test tests/adapter.test.ts tests/paths.test.ts tests/redact.test.ts tests/export.test.ts tests/cli.test.ts",
     "typecheck": "tsc --noEmit",
     "compile:linux-x64": "bun build --compile --target=bun-linux-x64 ./src/cli.ts --outfile dist/jsonl-to-pdf-linux-x64",
     "compile:linux-arm64": "bun build --compile --target=bun-linux-arm64 ./src/cli.ts --outfile dist/jsonl-to-pdf-linux-arm64",

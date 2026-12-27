@@ -36,6 +36,102 @@ function assertPdf(bytes: Buffer) {
   assert.match(bytes.subarray(-16).toString(), /%%EOF\s*$/);
 }
 
+function unknownOption(command: "convert" | "list") {
+  return (error: Error & { code: number; stdout: Buffer; stderr: Buffer }) => {
+    assert.equal(error.code, 2);
+    assert.equal(error.stdout.length, 0);
+    assert.equal(error.stderr.toString(), `Unknown option. Run jsonl-to-pdf ${command} --help for supported options.\n`);
+    return true;
+  };
+}
+
+test("unknown options stop explicit and implicit exports before any output", async (t) => {
+  const { dir, convert } = await fixture(t);
+  for (const args of [
+    ["convert", "first.jsonl", "--redcat", "-o", "-"],
+    ["first.jsonl", "--no-thinkng", "--output", "private.pdf"],
+    ["--no-subagent", "first.jsonl", "--output=-"],
+    ["first.jsonl", "--outpt=private.pdf"],
+    ["first.jsonl", "-x", "private.pdf"],
+    ["convert", "--current", "--titles"],
+    ["--json"],
+    ["first.jsonl", "--file=second.jsonl"],
+    ["first.jsonl", "--no-output"],
+    ["first.jsonl", "--no-thinking=true"],
+    ["first.jsonl", "--no-redact=false"],
+    ["first.jsonl", "-x", "--help"],
+  ]) {
+    await assert.rejects(convert(...args), unknownOption("convert"), args.join(" "));
+    assert.deepEqual((await readdir(dir)).sort(), ["first.jsonl", "second.jsonl"]);
+  }
+});
+
+test("incomplete values fail before discovery or unintended writes", async (t) => {
+  const { dir, convert } = await fixture(t);
+  for (const args of [
+    ["first.jsonl", "-o", "--redcat"],
+    ["first.jsonl", "--output="],
+    ["first.jsonl", "--agent", "--"],
+    ["first.jsonl", "--thinking=fales"],
+    ["first.jsonl", "--redact="],
+    ["first.jsonl", "--subagents=yes"],
+  ]) {
+    await assert.rejects(convert(...args), (error: Error & { code: number; stdout: Buffer; stderr: Buffer }) => {
+      assert.equal(error.code, 2);
+      assert.equal(error.stdout.length, 0);
+      assert.doesNotMatch(error.stderr.toString(), /first.jsonl|redcat|fales/);
+      return true;
+    });
+    assert.deepEqual((await readdir(dir)).sort(), ["first.jsonl", "second.jsonl"]);
+  }
+});
+
+test("list rejects conversion flags and preserves JSON, titles and option termination", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const project = join(dir, ".claude", "projects", "demo");
+  await mkdir(project, { recursive: true });
+  await writeFile(join(project, "demo.jsonl"), await readFile(join(dir, "first.jsonl")));
+  for (const option of ["--redact", "--no-thinking", "-o"]) {
+    await assert.rejects(convert("list", "--titles", "--json", option), unknownOption("list"));
+    assert.deepEqual((await readdir(dir)).sort(), [".claude", "first.jsonl", "second.jsonl"]);
+  }
+  const titled = await convert("list", "--titles", "--json");
+  assert.equal(JSON.parse(titled.stdout.toString())[0].title, "Same title");
+  const plain = await convert("list", "--json", "--", "--titles", "--redact", "--help");
+  assert.equal(JSON.parse(plain.stdout.toString())[0].title, undefined);
+});
+
+test("output aliases, inline values and option-like filenames keep their meaning", async (t) => {
+  const { dir, convert } = await fixture(t);
+  await writeFile(join(dir, "--help"), await readFile(join(dir, "first.jsonl")));
+  for (const [expected, ...args] of [
+    ["short name.pdf", "first.jsonl", "-o", "short name.pdf"],
+    ["long=name.pdf", "convert", "first.jsonl", "--output", "long=name.pdf"],
+    ["--dark.pdf", "--agent=claude-code", "--subagents-mode=none", "--output=--dark.pdf", "--", "--help"],
+  ]) {
+    const { stdout } = await convert(...args);
+    const path = join(dir, expected);
+    assert.equal(await realpath(stdout.toString().trim()), await realpath(path));
+    assertPdf(await readFile(path));
+  }
+});
+
+test("help and version never start discovery or conversion", async (t) => {
+  const { dir, convert } = await fixture(t);
+  for (const option of ["-h", "--help"]) {
+    assert.match((await convert(option)).stdout.toString(), /COMMANDS/);
+    assert.match((await convert("convert", option)).stdout.toString(), /--output/);
+    assert.match((await convert("list", option)).stdout.toString(), /--titles/);
+  }
+  for (const option of ["-v", "--version"]) {
+    const { stdout } = await convert(option);
+    assert.match(stdout.toString(), /^\d+\.\d+\.\d+\s*$/);
+    assert.deepEqual((await convert("first.jsonl", option)).stdout, stdout);
+    assert.deepEqual((await convert("list", option)).stdout, stdout);
+  }
+  assert.deepEqual((await readdir(dir)).sort(), ["first.jsonl", "second.jsonl"]);
+});
+
 test("CLI sharing flags produce the same PDFs as omitting the private blocks at source", async (t) => {
   const { dir, convert } = await fixture(t);
   const render = async (thinking: boolean, child: boolean, ...flags: string[]) => {

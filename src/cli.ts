@@ -1,16 +1,20 @@
 #!/usr/bin/env node
-import { defineCommand, runMain } from "citty";
+import { defineCommand, runCommand, runMain, type ArgsDef } from "citty";
 import { convertCommand } from "./commands/convert.js";
 import { listCommand } from "./commands/list.js";
-import { ExitCode } from "./utils/exit.js";
+import { ExitCode, fail } from "./utils/exit.js";
 import { log } from "./utils/log.js";
 
-// If the first positional argument doesn't name a known subcommand, default
+const subCommands = { convert: convertCommand, list: listCommand };
+const helpFlags = ["--help", "-h"];
+const versionFlags = ["--version", "-v"];
+
+// If the first argument doesn't name a known subcommand or global flag, default
 // to `convert` so `jsonl-to-pdf <file>` and `jsonl-to-pdf` (no args) both work
 // without colliding with citty's subcommand routing.
-const KNOWN = new Set(["convert", "list", "--help", "-h", "--version", "-v"]);
+const rootArgs = new Set([...Object.keys(subCommands), ...helpFlags, ...versionFlags]);
 const argv = process.argv.slice(2);
-if (argv.length === 0 || !KNOWN.has(argv[0])) {
+if (argv.length === 0 || !rootArgs.has(argv[0])) {
   argv.unshift("convert");
 }
 
@@ -22,17 +26,15 @@ for (let i = 1; i < argv.length && argv[i] !== "--"; i++) {
   }
 }
 
+const version = "1.0.3";
 const main = defineCommand({
   meta: {
     name: "jsonl-to-pdf",
-    version: "1.0.3",
+    version,
     description:
       "Turn AI coding-agent sessions (Claude Code today, more soon) into shareable PDFs.",
   },
-  subCommands: {
-    convert: convertCommand,
-    list: listCommand,
-  },
+  subCommands,
 });
 
 process.on("SIGINT", () => {
@@ -40,7 +42,55 @@ process.on("SIGINT", () => {
   process.exit(ExitCode.Sigint);
 });
 
-runMain(main, { rawArgs: argv }).catch((err: unknown) => {
+function optionTypes(definitions: ArgsDef) {
+  const options = new Map<string, ArgsDef[string]["type"]>();
+  for (const [key, def] of Object.entries(definitions)) {
+    if (def.type === "positional") continue;
+    options.set(`--${key}`, def.type);
+    if (def.type === "boolean") options.set(`--no-${key}`, def.type);
+    if ("alias" in def && def.alias) {
+      for (const alias of [def.alias].flat()) options.set(`-${alias}`, def.type);
+    }
+  }
+  return options;
+}
+
+async function run() {
+  const end = argv.indexOf("--");
+  const before = end === -1 ? argv : argv.slice(0, end);
+  const name = before.find((arg) => !arg.startsWith("-")) === "list" ? "list" : "convert";
+  const { args } = subCommands[name];
+  const definitions = typeof args === "function" ? args() : args;
+  const options = optionTypes((await definitions) ?? {});
+  for (const [i, arg] of before.entries()) {
+    if (!arg.startsWith("-") || rootArgs.has(arg)) continue;
+    // citty treats everything after --no- (including any '=') as the name.
+    const key = arg.startsWith("--no-") ? arg : arg.split("=", 1)[0];
+    const type = options.get(key);
+    if (!type) {
+      fail(ExitCode.BadArgs, `Unknown option. Run jsonl-to-pdf ${name} --help for supported options.`);
+    }
+    const inline = arg.includes("=");
+    // Do not let a missing output path send a private export to another file.
+    if (type === "string" && (inline ? arg.length === key.length + 1 : !before[i + 1] || before[i + 1].startsWith("-"))) {
+      fail(ExitCode.BadArgs, `Missing option value. Run jsonl-to-pdf ${name} --help for supported options.`);
+    }
+    if (type === "boolean" && inline && !["true", "false"].includes(arg.slice(key.length + 1))) {
+      fail(ExitCode.BadArgs, "Expected true or false for a boolean option.");
+    }
+  }
+
+  // runMain scans even positional arguments after "--" for help.
+  if (helpFlags.some((flag) => before.includes(flag))) return runMain(main, { rawArgs: before });
+  if (versionFlags.some((flag) => before.includes(flag))) {
+    // The help renderer prefixes version output with "[log]" in CI.
+    process.stdout.write(version + "\n");
+    return;
+  }
+  await runCommand(main, { rawArgs: argv });
+}
+
+run().catch((err: unknown) => {
   if (err instanceof Error) {
     log.error(err.message);
     if (process.env.DEBUG) process.stderr.write(`${err.stack}\n`);
