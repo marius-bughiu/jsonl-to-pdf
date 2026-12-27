@@ -281,6 +281,7 @@ test("a child with no readable turns cannot make an empty parent exportable", as
   await writeFile(join(dir, "parent.jsonl"), '{"type":"ai-title","aiTitle":"Demo"}');
   await writeFile(join(sub, "child.jsonl"), "{broken");
   await assert.rejects(convert("parent.jsonl"), { code: 4 });
+  await assert.rejects(convert("parent.jsonl", "--agent", "claude-code"), { code: 4 });
   assert.ok(!(await readdir(dir)).some((name) => name.endsWith(".pdf")));
 });
 
@@ -376,6 +377,131 @@ async function addSession(project: string, id: string, title: string, marker: st
 
 const pick = ["--no-subagents", "--redact", "-o", "selected.pdf"];
 
+const snapshot = '{"type":"file-history-snapshot","messageId":"log"}\n';
+const mixedPrefix = ["system", "file-history-snapshot", "progress", "queue-operation", "progress"]
+  .map((type) => JSON.stringify({ type, sessionId: "demo" }) + "\n").join("");
+
+function dialogue(id: string) {
+  return message("user", "Weekly check " + id) + "\n" + message("assistant", "LASTMARK" + id);
+}
+
+function checkDialogue(pdf: Buffer, id: string) {
+  assert.deepEqual(pageLines(pdf).slice(-4), ["USER", "Weekly check " + id, "ASSISTANT", "LASTMARK" + id]);
+}
+
+test("prefixed sessions export from files, stdout, the project picker and --current", async (t) => {
+  const { dir, convert } = await fixture(t);
+  // The child can inherit an 8.3 Windows temp path while realpath expands
+  // the user directory. Use the spelling the CLI sees when it encodes cwd.
+  const { stdout: childCwd } = await run(process.execPath, ["-p", "process.cwd()"], { cwd: dir });
+  const project = join(dir, ".claude", "projects", encodeProjectDir(childCwd.trimEnd()));
+  await mkdir(project, { recursive: true });
+  for (const n of [0, 4, 5, 12, "mixed"] as const) {
+    const file = join(project, "pre" + n + ".jsonl");
+    const source = (n === "mixed" ? mixedPrefix : snapshot.repeat(n)) + dialogue(String(n));
+    await writeFile(file, source);
+    const time = 1700000000 + (n === "mixed" ? 6 : n);
+    await utimes(file, time, time);
+    const out = "pre" + n + ".pdf";
+    const { stderr } = await convert(file, "-o", out);
+    assert.doesNotMatch(stderr.toString(), /Incomplete import/);
+    checkDialogue(await readFile(join(dir, out)), String(n));
+    assert.equal(await readFile(file, "utf8"), source);
+  }
+
+  const picked = await terminal(dir, ["\r", "pre12\r", "\r"], pick);
+  assert.deepEqual(picked.prompts.map((p) => p.reads), [0, 5, 5]);
+  assert.match(picked.prompts[2].frame, /Weekly check 12/);
+  const pdf = await readFile(join(dir, "selected.pdf"));
+  checkDialogue(pdf, "12");
+  const current = await terminal(dir, [], ["--current", "-o", "current.pdf"]);
+  assert.deepEqual(current.paths, [join(project, "pre12.jsonl")]);
+  assert.equal(current.peak, 1); // The probe closed before the import opened the file.
+  assert.deepEqual(await readFile(join(dir, "current.pdf")), pdf);
+});
+
+test("stdin replays the probe once, preserves warning locations and reads through the tail", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const sub = join(dir, "stdin", "subagents");
+  await mkdir(sub, { recursive: true });
+  await writeFile(join(sub, "child.jsonl"), message("user", "UNRELATED"));
+  const source = mixedPrefix + "{PRIVATE\n" + message("user", "Weekly check Ș") + "\n" +
+    snapshot.repeat(6000) + message("assistant", "LASTMARKȘ");
+  await writeFile(join(dir, "copy.txt"), source);
+  const file = await convert("copy.txt", "-o", "-");
+  const pipe = convert("convert", "-", "-o", "-");
+  pipe.child.stdin!.end(source);
+  const { stdout, stderr } = await pipe;
+  assert.deepEqual(stdout, file.stdout);
+  checkDialogue(stdout, "Ș");
+  assert.match(pageText(stdout), /Incomplete import.*turns: 2/);
+  assert.match(stderr.toString(), /1 malformed line .*line 6/);
+  assert.equal(stderr.toString().match(/Incomplete import/g)?.length, 1);
+  assert.doesNotMatch(stderr.toString() + pageText(stdout), /PRIVATE|UNRELATED/);
+});
+
+function parseFailure(error: Error & { code: number; stdout: Buffer; stderr: Buffer }) {
+  assert.equal(error.code, 4);
+  assert.equal(error.stdout.length, 0);
+  assert.match(error.stderr.toString(), /--agent claude-code/);
+  assert.doesNotMatch(error.stderr.toString(), /Rendering|PRIVATE/);
+  return true;
+}
+
+test("bookkeeping and unrelated JSONL cannot select Claude, even with plausible IDs and roles", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const msg = { role: "user", content: "PRIVATE" };
+  const unrelated = [
+    { type: "event", sessionId: "demo", message: msg },
+    { type: "user", message: msg },
+    { type: "assistant", sessionId: "demo", message: msg },
+    { type: "user", sessionId: 123, message: msg },
+    { type: "user", sessionId: "demo" },
+  ].map((row) => JSON.stringify(row)).join("\n");
+  const metadata = '{"type":"ai-title","aiTitle":"PRIVATE"}\n' +
+    '{"type":"permission-mode","permissionMode":"default"}\n' +
+    '{"type":"attachment","attachment":{"type":"file","content":"PRIVATE"}}';
+  for (const source of [snapshot.repeat(12), mixedPrefix, metadata, unrelated]) {
+    await writeFile(join(dir, "claude-code.jsonl"), source);
+    await assert.rejects(convert("claude-code.jsonl", "-o", "bad.pdf"), parseFailure);
+    const pipe = convert("-", "-o", "-");
+    pipe.child.stdin!.end(source);
+    await assert.rejects(pipe, parseFailure);
+  }
+  await assert.rejects(convert("first.jsonl", "--agent", "constructor", "-o", "-"), parseFailure);
+  await assert.rejects(convert("-", "--current", "-o", "-"), { code: 2 });
+  await assert.rejects(convert("missing.jsonl", "-o", "-"), { code: 3 });
+  assert.deepEqual((await readdir(dir)).sort(), ["claude-code.jsonl", "first.jsonl", "second.jsonl"]);
+});
+
+test("the 80-line limit counts blanks, malformed lines and nulls, and --agent bypasses it", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const prefix = snapshot.repeat(77) + "\r\nnull\r\n";
+  const source = prefix + dialogue("limit");
+  await writeFile(join(dir, "boundary.jsonl"), source);
+  checkDialogue((await convert("boundary.jsonl", "-o", "-")).stdout, "limit");
+  const late = prefix + "{PRIVATE\r\n" + dialogue("limit");
+  await writeFile(join(dir, "late.jsonl"), late);
+  await assert.rejects(convert("late.jsonl", "-o", "bad.pdf"), parseFailure);
+  const file = await convert("late.jsonl", "--agent=claude-code", "-o", "-");
+  assert.match(file.stderr.toString(), /1 malformed line .*line 80/);
+  checkDialogue(file.stdout, "limit");
+  const forced = convert("--stdin", "--agent", "claude-code", "-o", "forced.pdf");
+  forced.child.stdin!.end(late);
+  await forced;
+  assert.deepEqual(await readFile(join(dir, "forced.pdf")), file.stdout);
+  assert.ok(!(await readdir(dir)).includes("bad.pdf"));
+});
+
+test("stdin rejects at either cap without waiting for a newline or EOF", async (t) => {
+  const { convert } = await fixture(t);
+  for (const prefix of ["\nnull\n{bad\n{}\n".repeat(20), "x".repeat(256 * 1024)]) {
+    const pipe = convert("-", "-o", "-");
+    pipe.child.stdin!.write(prefix);
+    await assert.rejects(pipe, parseFailure);
+  }
+});
+
 test("picker opens only the chosen project, filters without rereading and exports each duplicate", async (t) => {
   const { dir } = await fixture(t);
   const projects = [0, 1, 2].map((n) => join(dir, ".claude", "projects", encodeProjectDir(join(dir, "Demo" + n))));
@@ -449,7 +575,9 @@ test("picker searches masked labels, distinguishes identical masks and keeps rea
 test("output aliases, inline values and option-like filenames keep their meaning", async (t) => {
   const { dir, convert } = await fixture(t);
   await writeFile(join(dir, "--help"), await readFile(join(dir, "first.jsonl")));
+  await writeFile(join(dir, "-"), await readFile(join(dir, "first.jsonl")));
   for (const [expected, ...args] of [
+    ["dash.pdf", "-o", "dash.pdf", "--", "-"],
     ["short name.pdf", "first.jsonl", "-o", "short name.pdf"],
     ["long=name.pdf", "convert", "first.jsonl", "--output", "long=name.pdf"],
     ["--dark.pdf", "--agent=claude-code", "--subagents-mode=none", "--output=--dark.pdf", "--", "--help"],

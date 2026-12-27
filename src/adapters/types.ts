@@ -1,3 +1,4 @@
+import type { JsonlInput } from "../parser/jsonl-stream.js";
 import type { NormalizedConversation } from "../model/ir.js";
 
 export interface AdapterOptions {
@@ -10,7 +11,7 @@ export interface AdapterOptions {
 
 export interface Adapter {
   id: string;
-  /** Best-effort detection of whether this adapter can parse the given file. */
-  detect(filePath: string): Promise<boolean>;
-  load(filePath: string, opts?: AdapterOptions): Promise<NormalizedConversation>;
+  /** Best-effort detection of whether this adapter can parse the given input. */
+  detect(input: JsonlInput): Promise<boolean>;
+  load(input: JsonlInput, opts?: AdapterOptions): Promise<NormalizedConversation>;
 }

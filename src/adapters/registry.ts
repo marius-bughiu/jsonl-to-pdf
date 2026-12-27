@@ -1,3 +1,4 @@
+import type { JsonlInput } from "../parser/jsonl-stream.js";
 import type { Adapter } from "./types.js";
 import { claudeCodeAdapter } from "./claude-code.js";
 
@@ -5,10 +6,10 @@ export const adapters: Record<string, Adapter> = {
   "claude-code": claudeCodeAdapter,
 };
 
-export async function detectAdapter(filePath: string): Promise<Adapter | null> {
+export async function detectAdapter(input: JsonlInput): Promise<Adapter | null> {
   for (const a of Object.values(adapters)) {
     try {
-      if (await a.detect(filePath)) return a;
+      if (await a.detect(input)) return a;
     } catch {
       // try next
     }
@@ -17,5 +18,5 @@ export async function detectAdapter(filePath: string): Promise<Adapter | null> {
 }
 
 export function getAdapter(id: string): Adapter | null {
-  return adapters[id] ?? null;
+  return Object.hasOwn(adapters, id) ? adapters[id] : null;
 }

@@ -2,6 +2,7 @@ import { defineCommand } from "citty";
 import { existsSync } from "node:fs";
 import { basename, resolve } from "node:path";
 import { detectAdapter, getAdapter } from "../adapters/registry.js";
+import { StreamInput } from "../parser/jsonl-stream.js";
 import { renderToPdf } from "../render/pdf.js";
 import { writeExport } from "./output.js";
 import { ExitCode, fail } from "../utils/exit.js";
@@ -21,6 +22,10 @@ export const convertCommand = defineCommand({
       description:
         "Path to the .jsonl file. Omit to launch the interactive picker.",
       required: false,
+    },
+    stdin: {
+      type: "boolean",
+      description: "Read JSONL from stdin with - or --stdin. Skip sub-agent files.",
     },
     output: {
       type: "string",
@@ -80,6 +85,9 @@ export const convertCommand = defineCommand({
       fail(ExitCode.BadArgs, 'Specify one output path or "-" for stdout.');
     }
 
+    if (args.stdin && (args.stdin !== true || args._.length || args.current)) {
+      fail(ExitCode.BadArgs, "Choose stdin, a file or --current as the only input.");
+    }
     if (!filePath && args.current === true) {
       const cur = await findCurrentSession();
       if (!cur) {
@@ -93,10 +101,10 @@ export const convertCommand = defineCommand({
       log.dim(`  → current session: ${display(cur.sessionId)}`);
     }
 
-    const interactive = !filePath;
-    if (!filePath) {
+    const interactive = !filePath && !args.stdin;
+    if (interactive) {
       if (args.output === "-") {
-        fail(ExitCode.BadArgs, "Provide an input file or --current when writing a PDF to stdout.");
+        fail(ExitCode.BadArgs, "Provide a file, stdin (-) or --current when writing a PDF to stdout.");
       }
       const picked = await pickSession({ includeSubagents, redact: doRedact });
       filePath = picked.session.filePath;
@@ -104,26 +112,29 @@ export const convertCommand = defineCommand({
       defaultName = sanitizeFilename(display(picked.session.title ?? picked.session.sessionId));
     }
 
-    const abs = resolve(filePath);
-    if (!existsSync(abs)) {
-      fail(ExitCode.FileNotFound, interactive ? "Selected session no longer exists." : `File not found: ${display(abs)}`);
+    const input = filePath ? resolve(filePath) : new StreamInput(process.stdin);
+    if (typeof input === "string" && !existsSync(input)) {
+      fail(ExitCode.FileNotFound, interactive ? "Selected session no longer exists." : `File not found: ${display(input)}`);
     }
 
     const adapter = args.agent
       ? getAdapter(String(args.agent))
-      : await detectAdapter(abs);
+      : await detectAdapter(input);
     if (!adapter) {
       fail(
         ExitCode.ParseError,
-        `No adapter could parse this file. Try --agent claude-code.`,
+        args.agent
+          ? "Unknown adapter. Try --agent claude-code."
+          : "No exportable turns recognized in the input prefix. Try --agent claude-code.",
       );
     }
 
     const compact = Boolean(args.compact);
     const includeThinking = args.thinking === true && !compact;
 
-    log.info(`Parsing ${interactive ? "selected session" : display(basename(abs))} (${adapter.id})…`);
-    const conv = await adapter.load(abs, {
+    const label = typeof input === "string" ? display(basename(input)) : "stdin";
+    log.info(`Parsing ${interactive ? "selected session" : label} (${adapter.id})…`);
+    const conv = await adapter.load(input, {
       includeSubagents,
       includeThinking,
       redact: doRedact,

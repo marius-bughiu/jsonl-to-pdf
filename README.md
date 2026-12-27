@@ -109,7 +109,8 @@ If a character cannot be displayed and copied reliably, the page shows **◊** i
 
 | Flag | What it does on main |
 |---|---|
-| `-o, --output <path>` | Choose a new file, or use `-` to pipe the PDF to stdout with a file or `--current`. An existing path returns an error. |
+| `-o, --output <path>` | Choose a new file, or use `-` to pipe the PDF to stdout with a file, stdin or `--current`. An existing path returns an error. |
+| `-, --stdin` | Read a single JSONL stream from stdin. No child files are opened. |
 | `--no-subagents` | Skip the conversations of any sub-agents the main agent spawned. |
 | `--subagents-mode <mode>` | Render sub-agents inline (default), in an `appendix`, or omit them with `none`. |
 | `--compact` | Hide thinking blocks and trim long tool I/O to ~30 lines. |
@@ -119,6 +120,15 @@ If a character cannot be displayed and copied reliably, the page shows **◊** i
 | `--agent <id>` | Force the adapter (default: auto-detect). |
 
 Run `jsonl-to-pdf convert --help` for the full list.
+
+On **main**, file, picker, `--current` and stdin exports look for a Claude Code user or assistant message with a session ID and matching role. Bookkeeping records can come first. Detection stops after 80 physical lines or 256 KiB, whichever comes first. Blank and malformed lines count. The message must end with a line break within the byte limit or reach EOF before it.
+
+If detection fails, the command exits with code 4 and writes no PDF. For a known Claude Code log, retry with `--agent claude-code` to skip detection. The limits apply only to detection. The importer reads the full input, including the prefix.
+
+```bash
+jsonl-to-pdf convert - -o demo.pdf < demo.jsonl
+jsonl-to-pdf convert session.jsonl --agent claude-code -o session.pdf
+```
 
 ---
 
