@@ -127,7 +127,23 @@ export const convertCommand = defineCommand({
       includeThinking,
       redact: doRedact,
     });
-    log.dim(`  → ${conv.turns.length} turns, ${conv.title ?? conv.id}`);
+    if (conv.importLoss) {
+      const { malformedLines, unsupportedBlocks, locations } = conv.importLoss;
+      const counts = [
+        malformedLines && `${malformedLines} malformed line${malformedLines === 1 ? "" : "s"}`,
+        unsupportedBlocks && `${unsupportedBlocks} unsupported block${unsupportedBlocks === 1 ? "" : "s"}`,
+      ].filter(Boolean);
+      const sample = malformedLines + unsupportedBlocks > locations.length ? "e.g. " : "";
+      log.warn(`Incomplete import. Skipped ${counts.join(" and ")} (${sample}${locations.join(", ")}).`);
+    }
+    if (!conv.turns.length) {
+      if (conv.filteredThinking) {
+        fail(ExitCode.ParseError, "All exportable content was excluded by filters. Try without --no-thinking or --compact.");
+      }
+      const note = includeSubagents ? "" : " Sub-agents were excluded by filters.";
+      fail(ExitCode.ParseError, "No exportable turns found." + note);
+    }
+    log.dim(`  → ${conv.turns.length} turns`);
 
     const render = (output: string) => renderToPdf(conv, {
       compact,

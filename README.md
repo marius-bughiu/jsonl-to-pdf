@@ -95,7 +95,7 @@ Run `jsonl-to-pdf --help` for the full list.
 
 ## What it captures
 
-Out of the box, `jsonl-to-pdf` keeps the **full fidelity** of the session:
+By default, `jsonl-to-pdf` includes the following content from supported Claude Code records.
 
 - Every user prompt and assistant response
 - *Thinking* blocks (the model's internal reasoning)
@@ -105,6 +105,10 @@ Out of the box, `jsonl-to-pdf` keeps the **full fidelity** of the session:
 - **Sub-agents** — when the main agent spawned a `Task`/`Agent`, that whole sub-conversation is rendered nested at the right place. Recursive. Sub-agents that spawn sub-agents work too.
 
 For a shorter export, `--compact` hides thinking blocks and trims long tool input and output. Use `--no-subagents` to omit nested conversations. The parent session still includes its own prompts, tool calls and results, which can repeat information from a child.
+
+When the CLI skips malformed JSON lines or unsupported message blocks, it reports counts and up to five example locations on stderr. This includes errors in any sub-agents you import. If readable turns remain, the export succeeds and the PDF cover says **Incomplete import**.
+
+If there are no turns to export, the CLI exits with code 4 and leaves stdout and existing files untouched. If your filters removed all the content, try again without those filters.
 
 ---
 

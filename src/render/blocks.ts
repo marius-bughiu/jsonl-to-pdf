@@ -351,6 +351,13 @@ export function renderConversation(
 
 function renderCover(doc: Doc, theme: Theme, conv: NormalizedConversation): void {
   const p = theme.palette;
+  if (conv.importLoss) {
+    doc.font("bodyBold").fontSize(theme.fontSize.h1).fillColor(p.accent);
+    doc.text("Incomplete import. Some content was skipped.", theme.page.margin, doc.y, {
+      width: contentWidth(theme),
+    });
+    doc.y += 6;
+  }
   doc.font("bodyBold").fontSize(theme.fontSize.title).fillColor(p.fg);
   doc.text(conv.title || conv.id, theme.page.margin, doc.y, {
     width: contentWidth(theme),

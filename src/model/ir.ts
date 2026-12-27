@@ -23,6 +23,13 @@ export interface Turn {
   uuid?: string;
 }
 
+export interface ImportLoss {
+  malformedLines: number;
+  unsupportedBlocks: number;
+  /** Bounded examples from the parent and enabled sub-agents, without file names or input text. */
+  locations: string[];
+}
+
 export interface NormalizedConversation {
   id: string;
   title?: string;
@@ -33,4 +40,6 @@ export interface NormalizedConversation {
   startedAt?: string;
   endedAt?: string;
   turns: Turn[];
+  importLoss?: ImportLoss;
+  filteredThinking?: boolean;
 }
