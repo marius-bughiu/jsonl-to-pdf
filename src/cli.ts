@@ -3,6 +3,7 @@ import { defineCommand, runCommand, runMain, type ArgsDef } from "citty";
 import { convertCommand } from "./commands/convert.js";
 import { listCommand } from "./commands/list.js";
 import { reviewCommand } from "./commands/review.js";
+import { fontLicenses } from "./render/fonts.js";
 import { ExitCode, fail } from "./utils/exit.js";
 import { log } from "./utils/log.js";
 
@@ -15,6 +16,7 @@ const versionFlags = ["--version", "-v"];
 // without colliding with citty's subcommand routing.
 const rootArgs = new Set([...Object.keys(subCommands), ...helpFlags, ...versionFlags]);
 const argv = process.argv.slice(2);
+const showLicenses = argv.length === 1 && argv[0] === "--font-licenses";
 if (argv.length === 0 || !rootArgs.has(argv[0])) {
   argv.unshift("convert");
 }
@@ -33,7 +35,7 @@ const main = defineCommand({
     name: "jsonl-to-pdf",
     version,
     description:
-      "Turn AI coding-agent sessions (Claude Code today, more soon) into shareable PDFs.",
+      "Turn AI coding-agent sessions (Claude Code today, more soon) into shareable PDFs. Run --font-licenses for font notices.",
   },
   subCommands,
 });
@@ -57,6 +59,10 @@ function optionTypes(definitions: ArgsDef) {
 }
 
 async function run() {
+  if (showLicenses) {
+    process.stdout.write(fontLicenses());
+    return;
+  }
   const end = argv.indexOf("--");
   const before = end === -1 ? argv : argv.slice(0, end);
   const command = before.find((arg) => !arg.startsWith("-"));

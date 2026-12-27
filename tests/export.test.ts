@@ -88,6 +88,36 @@ function message(role: string, content: unknown) {
   return JSON.stringify({ type: role, sessionId: "synthetic", message: { role, content } });
 }
 
+test("font notices include both complete licenses without reading a session", async (t) => {
+  const { convert } = await fixture(t);
+  const { stdout } = await convert("--font-licenses");
+  for (const name of ["pt-sans", "pt-mono"]) {
+    const path = createRequire(import.meta.url).resolve(`@expo-google-fonts/${name}/LICENSE_FONT`);
+    assert.ok(stdout.includes(await readFile(path)));
+  }
+});
+
+test("standalone Bun exports and font notices work away from node_modules", {
+  skip: process.env.J2PDF_TEST_BUN !== "1" && "Run with J2PDF_TEST_BUN=1 and Bun installed",
+}, async (t) => {
+  const { dir, convert } = await fixture(t);
+  const binary = join(dir, process.platform === "win32" ? "j2pdf.exe" : "j2pdf");
+  await run("bun", ["build", "--compile", cli, "--outfile", binary]);
+  const standalone = (...args: string[]) => run(binary, args, {
+    cwd: dir, env: { ...process.env, HOME: dir, USERPROFILE: dir, CLAUDE_CONFIG_DIR: dir },
+    encoding: "buffer", timeout: 30000,
+  });
+  assert.deepEqual((await standalone("--font-licenses")).stdout, (await convert("--font-licenses")).stdout);
+  await writeFile(join(dir, "lang.jsonl"), message("user", "București Привет"));
+  for (const command of ["convert", "review"]) {
+    const out = command + ".pdf";
+    await standalone(command, "lang.jsonl", "-o", out);
+    const pdf = await readFile(join(dir, out));
+    assertPdf(pdf);
+    assert.match(pageText(pdf), /București Привет/);
+  }
+});
+
 test("light, dark and review preserve selectable multilingual text and report missing glyphs once", async (t) => {
   const { dir, convert } = await fixture(t);
   const wrapped = "București Привет ".repeat(7).trim();

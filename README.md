@@ -210,10 +210,14 @@ node dist/cli.js list
 
 PRs welcome. Adapter contributions especially welcome — see `src/adapters/claude-code.ts` for the shape.
 
+With Bun installed, run `J2PDF_TEST_BUN=1 npm test` in a POSIX shell to also compile a temporary native binary and check both PDF commands and the bundled font notices offline.
+
 ---
 
 ## License
 
 MIT — see [LICENSE](./LICENSE).
+
+On **main**, `jsonl-to-pdf --font-licenses` prints both complete font notices offline, including in the standalone binary.
 
 [PT Sans](https://github.com/google/fonts/blob/main/ofl/ptsans/OFL.txt) and [PT Mono](https://github.com/google/fonts/blob/main/ofl/ptmono/OFL.txt) are © 2010 and 2011 ParaType Ltd., respectively. The SIL Open Font License 1.1 permits PDF embedding and redistribution with software. Keep each font’s copyright and license notice when redistributing the fonts. The `@expo-google-fonts/pt-sans` and `@expo-google-fonts/pt-mono` packages include these notices in `LICENSE_FONT`. Together at version 0.4.1 they add about 1.16 MB to the download and 1.75 MB unpacked.

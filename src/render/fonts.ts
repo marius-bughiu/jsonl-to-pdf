@@ -1,15 +1,32 @@
+import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { log } from "../utils/log.js";
 import type { Doc } from "./flow.js";
 
-// Resolve only the installed font files, independent of the input directory.
-const require = createRequire(import.meta.url);
-export const fonts = {
-  body: require.resolve("@expo-google-fonts/pt-sans/400Regular/PTSans_400Regular.ttf"),
-  bodyBold: require.resolve("@expo-google-fonts/pt-sans/700Bold/PTSans_700Bold.ttf"),
-  bodyItalic: require.resolve("@expo-google-fonts/pt-sans/400Regular_Italic/PTSans_400Regular_Italic.ttf"),
-  mono: require.resolve("@expo-google-fonts/pt-mono/400Regular/PTMono_400Regular.ttf"),
+// Bun's compiler embeds literal require() targets. Node and uncompiled Bun
+// resolve package assets instead of trying to execute TTF files as modules.
+declare const Bun: { embeddedFiles?: readonly unknown[] };
+const standalone = typeof Bun !== "undefined" && !!Bun.embeddedFiles?.length;
+const { resolve } = createRequire(import.meta.url);
+export const fonts = standalone ? {
+  body: require("@expo-google-fonts/pt-sans/400Regular/PTSans_400Regular.ttf"),
+  bodyBold: require("@expo-google-fonts/pt-sans/700Bold/PTSans_700Bold.ttf"),
+  bodyItalic: require("@expo-google-fonts/pt-sans/400Regular_Italic/PTSans_400Regular_Italic.ttf"),
+  mono: require("@expo-google-fonts/pt-mono/400Regular/PTMono_400Regular.ttf"),
+} : {
+  body: resolve("@expo-google-fonts/pt-sans/400Regular/PTSans_400Regular.ttf"),
+  bodyBold: resolve("@expo-google-fonts/pt-sans/700Bold/PTSans_700Bold.ttf"),
+  bodyItalic: resolve("@expo-google-fonts/pt-sans/400Regular_Italic/PTSans_400Regular_Italic.ttf"),
+  mono: resolve("@expo-google-fonts/pt-mono/400Regular/PTMono_400Regular.ttf"),
 };
+
+export function fontLicenses(): string {
+  const sans = standalone ? require("@expo-google-fonts/pt-sans/LICENSE_FONT")
+    : resolve("@expo-google-fonts/pt-sans/LICENSE_FONT");
+  const mono = standalone ? require("@expo-google-fonts/pt-mono/LICENSE_FONT")
+    : resolve("@expo-google-fonts/pt-mono/LICENSE_FONT");
+  return `PT Sans\n${readFileSync(sans, "utf8")}\nPT Mono\n${readFileSync(mono, "utf8")}\n`;
+}
 
 const warned = new WeakSet<Doc>();
 
