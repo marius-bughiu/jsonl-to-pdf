@@ -1,6 +1,7 @@
 import type { Block, NormalizedConversation, Turn } from "../model/ir.js";
 import {
   contentWidth,
+  ensureSpace,
   flowCode,
   flowProse,
   hrule,
@@ -9,6 +10,7 @@ import {
   type Doc,
   type TextStyle,
 } from "./flow.js";
+import { fonts } from "./fonts.js";
 import type { Theme } from "./theme.js";
 
 export interface RenderOptions {
@@ -29,15 +31,16 @@ function rolePill(doc: Doc, theme: Theme, role: Turn["role"]): void {
       : role === "assistant"
         ? palette.assistantFg
         : palette.systemFg;
-  doc.font("bodyBold").fontSize(theme.fontSize.small).fillColor(fg);
+  doc.font(fonts.bodyBold).fontSize(theme.fontSize.small).fillColor(fg);
   const w = doc.widthOfString(text) + 12;
-  const h = theme.fontSize.small + 6;
+  const h = doc.currentLineHeight() + 6;
+  ensureSpace(doc, theme, h + 4 + theme.fontSize.body * 1.35);
   const x = theme.page.margin;
   const y = doc.y;
   doc.save();
   doc.roundedRect(x, y, w, h, 3).fillOpacity(0.12).fill(fg).fillOpacity(1);
   doc.restore();
-  doc.font("bodyBold").fontSize(theme.fontSize.small).fillColor(fg);
+  doc.font(fonts.bodyBold).fontSize(theme.fontSize.small).fillColor(fg);
   doc.text(text, x + 6, y + 3, { lineBreak: false });
   doc.y = y + h + 4;
 }
@@ -162,10 +165,8 @@ export function renderBlocks(
         break;
       }
       case "toolCall": {
-        // Header
-        doc.font("bodyBold").fontSize(theme.fontSize.small).fillColor(theme.palette.toolHeaderFg);
-        doc.text(`▸ ${block.name}`, theme.page.margin + indent, doc.y, { lineBreak: false });
-        doc.y += theme.fontSize.small + 4;
+        flowProse(doc, theme, bareBox(theme, indent), styles.toolHeader, `Tool: ${block.name}`);
+        spacer(doc, theme, 2);
         const inputText = stringifyInput(block.input);
         if (inputText.trim()) {
           flowCode(
@@ -180,11 +181,9 @@ export function renderBlocks(
         break;
       }
       case "toolResult": {
-        doc.font("bodyBold").fontSize(theme.fontSize.small).fillColor(theme.palette.muted);
-        doc.text(block.isError ? "← result (error)" : "← result", theme.page.margin + indent, doc.y, {
-          lineBreak: false,
-        });
-        doc.y += theme.fontSize.small + 4;
+        flowProse(doc, theme, bareBox(theme, indent),
+          { ...styles.toolHeader, color: theme.palette.muted }, block.isError ? "Result (error)" : "Result");
+        spacer(doc, theme, 2);
         const text = block.output || "(empty)";
         flowCode(
           doc,
@@ -247,7 +246,7 @@ export function renderBlocks(
             theme,
             bareBox(theme, indent),
             styles.bodyMuted,
-            `↪ sub-agent: ${block.agentType ?? "agent"}${block.description ? ` — ${block.description}` : ""} (see appendix)`,
+            `Sub-agent: ${block.agentType ?? "agent"}${block.description ? ` — ${block.description}` : ""} (see appendix)`,
           );
           spacer(doc, theme, theme.spacing.paragraph);
           break;
@@ -280,19 +279,11 @@ function renderSubagentInline(
   const p = theme.palette;
   const subIndent = indent + 14;
 
-  // Badge header
-  const badgeText = `↪ ${block.agentType ?? "sub-agent"}${block.description ? ` — ${block.description}` : ""}`;
-  doc.font("bodyBold").fontSize(theme.fontSize.small).fillColor(p.subagentBadgeFg);
-  const x = theme.page.margin + subIndent;
-  const y = doc.y;
-  const w = Math.min(doc.widthOfString(badgeText) + 12, contentWidth(theme) - subIndent);
-  const h = theme.fontSize.small + 6;
-  doc.save();
-  doc.rect(x, y, w, h).fill(p.subagentBadgeBg);
-  doc.restore();
-  doc.font("bodyBold").fontSize(theme.fontSize.small).fillColor(p.subagentBadgeFg);
-  doc.text(badgeText, x + 6, y + 3, { lineBreak: false, width: w - 12 });
-  doc.y = y + h + 4;
+  const badgeText = `Sub-agent: ${block.agentType ?? "agent"}${block.description ? ` — ${block.description}` : ""}`;
+  flowProse(doc, theme, { ...bareBox(theme, subIndent), paddingX: 6, paddingY: 3 },
+    { font: "bodyBold", size: theme.fontSize.small, color: p.subagentBadgeFg, bg: p.subagentBadgeBg },
+    badgeText);
+  spacer(doc, theme, 4);
 
   // Recurse turns with a left rule indicator
   for (const turn of block.conversation.turns) {
@@ -333,12 +324,9 @@ export function renderConversation(
   for (const turn of conv.turns) {
     rolePill(doc, theme, turn.role);
     if (turn.timestamp) {
-      doc
-        .font("bodyItalic")
-        .fontSize(theme.fontSize.small)
-        .fillColor(theme.palette.muted);
-      doc.text(formatTs(turn.timestamp), theme.page.margin, doc.y, { lineBreak: false });
-      doc.y += theme.fontSize.small + 2;
+      flowProse(doc, theme, bareBox(theme, 0),
+        { font: "bodyItalic", size: theme.fontSize.small, color: theme.palette.muted },
+        formatTs(turn.timestamp));
     }
     renderBlocks(doc, theme, turn.blocks, opts, 0);
     hrule(doc, theme, theme.palette.rule, 4);
@@ -351,19 +339,15 @@ export function renderConversation(
 
 function renderCover(doc: Doc, theme: Theme, conv: NormalizedConversation): void {
   const p = theme.palette;
+  const box = bareBox(theme, 0);
   if (conv.importLoss) {
-    doc.font("bodyBold").fontSize(theme.fontSize.h1).fillColor(p.accent);
-    doc.text("Incomplete import. Some content was skipped.", theme.page.margin, doc.y, {
-      width: contentWidth(theme),
-    });
-    doc.y += 6;
+    flowProse(doc, theme, box, { font: "bodyBold", size: theme.fontSize.h1, color: p.accent },
+      "Incomplete import. Some content was skipped.");
+    spacer(doc, theme, 6);
   }
-  doc.font("bodyBold").fontSize(theme.fontSize.title).fillColor(p.fg);
-  doc.text(conv.title || conv.id, theme.page.margin, doc.y, {
-    width: contentWidth(theme),
-  });
-  doc.y += 6;
-  doc.font("body").fontSize(theme.fontSize.small).fillColor(p.muted);
+  flowProse(doc, theme, box, { font: "bodyBold", size: theme.fontSize.title, color: p.fg },
+    conv.title || conv.id);
+  spacer(doc, theme, 6);
   const meta: string[] = [];
   if (conv.agent) meta.push(`agent: ${conv.agent}`);
   if (conv.model) meta.push(`model: ${conv.model}`);
@@ -372,10 +356,9 @@ function renderCover(doc: Doc, theme: Theme, conv: NormalizedConversation): void
   if (conv.startedAt) meta.push(`started: ${formatTs(conv.startedAt)}`);
   if (conv.endedAt && conv.endedAt !== conv.startedAt) meta.push(`ended: ${formatTs(conv.endedAt)}`);
   meta.push(`turns: ${conv.turns.length}`);
-  doc.text(meta.join("  ·  "), theme.page.margin, doc.y, {
-    width: contentWidth(theme),
-  });
-  doc.y += theme.fontSize.small + 6;
+  flowProse(doc, theme, box, { font: "body", size: theme.fontSize.small, color: p.muted },
+    meta.join("  ·  "));
+  spacer(doc, theme, theme.fontSize.small + 6);
   hrule(doc, theme, p.rule, 8);
 }
 
@@ -388,7 +371,7 @@ function renderAppendix(
   const subs = collectSubagents(conv);
   if (subs.length === 0) return;
   doc.addPage();
-  doc.font("bodyBold").fontSize(theme.fontSize.h1).fillColor(theme.palette.fg);
+  doc.font(fonts.bodyBold).fontSize(theme.fontSize.h1).fillColor(theme.palette.fg);
   doc.text("Appendix — Sub-agents", theme.page.margin, doc.y);
   doc.y += theme.fontSize.h1 + 6;
   for (const sub of subs) {

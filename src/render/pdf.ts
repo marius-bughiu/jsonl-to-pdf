@@ -5,7 +5,7 @@ import PDFDocument from "pdfkit";
 import type { NormalizedConversation } from "../model/ir.js";
 import { renderConversation, type RenderOptions } from "./blocks.js";
 import { makeTheme } from "./theme.js";
-import { loadFonts, registerFonts } from "./fonts.js";
+import { fonts } from "./fonts.js";
 
 export interface RenderToPdfOptions extends RenderOptions {
   dark: boolean;
@@ -18,13 +18,13 @@ export async function renderToPdf(
   opts: RenderToPdfOptions,
 ): Promise<void> {
   const theme = makeTheme(opts.dark);
-  const fonts = await loadFonts();
   // PDFKit serializes this date when the stream ends. A malformed timestamp
   // would otherwise fail after writing most of the document, including on stdout.
   const endedAt = conv.endedAt ? Date.parse(conv.endedAt) : NaN;
 
   const doc = new PDFDocument({
     autoFirstPage: false,
+    font: fonts.body,
     size: [theme.page.width, theme.page.height],
     margin: theme.page.margin,
     bufferPages: false,
@@ -36,7 +36,6 @@ export async function renderToPdf(
       CreationDate: new Date(Number.isFinite(endedAt) ? endedAt : 0),
     },
   });
-  registerFonts(doc, fonts);
 
   const stream =
     typeof opts.output === "string"

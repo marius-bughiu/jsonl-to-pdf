@@ -164,7 +164,8 @@ export const convertCommand = defineCommand({
       }
       throw error;
     });
-    log.success(`Wrote ${display(out)}`);
+    // A generated filename can contain the first message. Keep it off stderr.
+    log.success(args.output ? `Wrote ${display(out)}` : "Wrote PDF.");
     process.stdout.write(`${resolve(out)}\n`);
   },
 });
