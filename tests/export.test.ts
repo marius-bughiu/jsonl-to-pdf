@@ -391,7 +391,10 @@ function checkDialogue(pdf: Buffer, id: string) {
 
 test("prefixed sessions export from files, stdout, the project picker and --current", async (t) => {
   const { dir, convert } = await fixture(t);
-  const project = join(dir, ".claude", "projects", encodeProjectDir(await realpath(dir)));
+  // The child can inherit an 8.3 Windows temp path while realpath expands
+  // the user directory. Use the spelling the CLI sees when it encodes cwd.
+  const { stdout: childCwd } = await run(process.execPath, ["-p", "process.cwd()"], { cwd: dir });
+  const project = join(dir, ".claude", "projects", encodeProjectDir(childCwd.trimEnd()));
   await mkdir(project, { recursive: true });
   for (const n of [0, 4, 5, 12, "mixed"] as const) {
     const file = join(project, "pre" + n + ".jsonl");
