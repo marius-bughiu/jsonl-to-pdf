@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { readdir } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { readJsonlLines } from "../parser/jsonl-stream.js";
-import type { Block, NormalizedConversation, Turn } from "../model/ir.js";
+import type { Block, ImportLoss, NormalizedConversation, Turn } from "../model/ir.js";
 import { redact, redactDeep } from "../utils/redact.js";
 import type { Adapter, AdapterOptions } from "./types.js";
 
@@ -29,7 +29,7 @@ interface AnyContentBlock {
 
 interface ClaudeMessage {
   role?: "user" | "assistant" | "system";
-  content?: string | AnyContentBlock[];
+  content?: string | (AnyContentBlock | null)[];
   model?: string;
 }
 
@@ -75,15 +75,35 @@ export const claudeCodeAdapter: Adapter = {
     }
     return false;
   },
-  load(filePath, opts = {}): Promise<NormalizedConversation> {
-    return loadClaudeCode(filePath, opts);
+  async load(filePath, opts = {}): Promise<NormalizedConversation> {
+    const state: LoadState = { files: 0 };
+    const conv = await loadClaudeCode(filePath, opts, state);
+    return { ...conv, importLoss: state.loss, filteredThinking: state.filteredThinking };
   },
 };
+
+interface LoadState {
+  files: number;
+  loss?: ImportLoss;
+  filteredThinking?: boolean;
+}
 
 async function loadClaudeCode(
   filePath: string,
   opts: AdapterOptions,
+  state: LoadState,
 ): Promise<NormalizedConversation> {
+  // Count each file once as it's read, independent of how its turns are rendered.
+  const fileIndex = state.files++;
+  function skipped(kind: "malformedLines" | "unsupportedBlocks", line: number) {
+    const loss = (state.loss ??= { malformedLines: 0, unsupportedBlocks: 0, locations: [] });
+    loss[kind]++;
+    if (loss.locations.length < 5) {
+      const location = fileIndex ? `sub-agent ${fileIndex} line ${line}` : `line ${line}`;
+      if (!loss.locations.includes(location)) loss.locations.push(location);
+    }
+  }
+
   const includeSubagents = opts.includeSubagents ?? true;
   const includeThinking = opts.includeThinking ?? true;
   const doRedact = opts.redact ?? false;
@@ -129,7 +149,8 @@ async function loadClaudeCode(
           // ignore
         }
       }
-      const subConv = await loadClaudeCode(subFile, opts);
+      const subConv = await loadClaudeCode(subFile, opts, state);
+      if (!subConv.turns.length) continue;
       const displayDescription = description && scrub(description);
       if (!subConv.title && displayDescription) subConv.title = displayDescription;
       const block: Block = {
@@ -148,6 +169,7 @@ async function loadClaudeCode(
   // tree — Claude Code already writes lines in chronological/reply order, so
   // appending in order produces the correct narrative.
   for await (const line of readJsonlLines<ClaudeLine>(filePath)) {
+    if (line.error) skipped("malformedLines", line.lineNumber);
     if (line.value === null) continue;
     const v = line.value;
 
@@ -196,7 +218,11 @@ async function loadClaudeCode(
     }
 
     const msg = v.message;
-    if (!msg) continue;
+    if (!msg || (msg.role !== "assistant" && msg.role !== "user")) continue;
+    if (typeof msg.content !== "string" && !Array.isArray(msg.content)) {
+      skipped("unsupportedBlocks", line.lineNumber);
+      continue;
+    }
     const uuid = v.uuid && scrub(v.uuid);
 
     if (msg.role === "assistant") {
@@ -204,15 +230,17 @@ async function loadClaudeCode(
       const blocks: Block[] = [];
       if (Array.isArray(msg.content)) {
         for (const cb of msg.content) {
-          if (cb.type === "text" && typeof cb.text === "string") {
+          if (cb?.type === "text" && typeof cb.text === "string") {
             const text = scrub(cb.text);
             if (text.trim()) blocks.push({ kind: "text", text });
-          } else if (cb.type === "thinking" && typeof cb.thinking === "string") {
+          } else if (cb?.type === "thinking" && typeof cb.thinking === "string") {
             if (includeThinking) {
               const text = scrub(cb.thinking);
               if (text.trim()) blocks.push({ kind: "reasoning", text });
+            } else if (cb.thinking.trim()) {
+              state.filteredThinking = true;
             }
-          } else if (cb.type === "tool_use") {
+          } else if (cb?.type === "tool_use") {
             const id = scrub(cb.id ?? "");
             const name = scrub(cb.name ?? "tool");
             const input = doRedact ? redactDeep(cb.input) : cb.input;
@@ -235,12 +263,14 @@ async function loadClaudeCode(
                 }
               }
             }
-          } else if (cb.type === "image" && cb.source?.data) {
+          } else if (cb?.type === "image" && cb.source?.data) {
             blocks.push({
               kind: "attachment",
               mime: scrub(cb.source.media_type ?? "image/png"),
               data: cb.source.data,
             });
+          } else {
+            skipped("unsupportedBlocks", line.lineNumber);
           }
         }
       } else if (typeof msg.content === "string" && msg.content.trim()) {
@@ -258,7 +288,7 @@ async function loadClaudeCode(
       let isToolResult = false;
       if (Array.isArray(msg.content)) {
         for (const cb of msg.content) {
-          if (cb.type === "tool_result") {
+          if (cb?.type === "tool_result") {
             isToolResult = true;
             const out = stringifyToolResult(cb.content);
             blocks.push({
@@ -267,18 +297,20 @@ async function loadClaudeCode(
               output: scrub(out),
               isError: cb.is_error === true,
             });
-          } else if (cb.type === "text" && typeof cb.text === "string") {
+          } else if (cb?.type === "text" && typeof cb.text === "string") {
             if (cb.text.trim()) {
               const text = scrub(cb.text);
               blocks.push({ kind: "text", text });
               if (!firstUserText && !v.isSidechain) firstUserText = text;
             }
-          } else if (cb.type === "image" && cb.source?.data) {
+          } else if (cb?.type === "image" && cb.source?.data) {
             blocks.push({
               kind: "attachment",
               mime: scrub(cb.source.media_type ?? "image/png"),
               data: cb.source.data,
             });
+          } else {
+            skipped("unsupportedBlocks", line.lineNumber);
           }
         }
       } else if (typeof msg.content === "string" && msg.content.trim()) {

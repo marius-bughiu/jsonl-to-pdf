@@ -7,6 +7,7 @@ import { basename, isAbsolute, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { inflateSync } from "node:zlib";
 import { writeExport } from "../src/commands/output.js";
 
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
@@ -35,6 +36,116 @@ function assertPdf(bytes: Buffer) {
   assert.equal(bytes.subarray(0, 5).toString(), "%PDF-");
   assert.match(bytes.subarray(-16).toString(), /%%EOF\s*$/);
 }
+
+// These one-page ASCII fixtures use PDFKit's built-in fonts. Join the hex
+// text runs in the compressed page stream, including splits for kerning.
+function pageText(pdf: Buffer) {
+  assertPdf(pdf);
+  const stream = pdf.toString("latin1").match(/\nstream\n([\s\S]*?)\nendstream/);
+  assert.ok(stream);
+  const page = inflateSync(Buffer.from(stream[1], "latin1")).toString();
+  return Array.from(page.matchAll(/<([0-9a-f]+)>/gi), (m) => Buffer.from(m[1], "hex").toString()).join("");
+}
+
+function message(role: string, content: unknown) {
+  return JSON.stringify({ type: role, sessionId: "synthetic", message: { role, content } });
+}
+
+test("partial imports warn before rendering and mark the PDF without losing valid turns", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const first = message("user", "FIRSTMARK");
+  const last = message("assistant", "LASTMARK");
+  await writeFile(join(dir, "partial.jsonl"), [first, last].join("\n"));
+  const clean = await convert("partial.jsonl", "-o", "-");
+  assert.doesNotMatch(clean.stderr.toString() + pageText(clean.stdout), /Incomplete import/);
+
+  const malformed = '{"type":"assistant","text":"HIDDENMARK"';
+  const unknown = message("assistant", [{ type: "made_up", text: "HIDDENMARK" }]);
+  for (const [lines, expected] of [
+    [[first, malformed, last], /1 malformed line .*line 2/],
+    [[first, last, malformed], /1 malformed line .*line 3/],
+    [[first, unknown, last], /1 unsupported block .*line 2/],
+    [[first, message("user", [null]), last], /1 unsupported block .*line 2/],
+  ] as const) {
+    await writeFile(join(dir, "partial.jsonl"), lines.join("\n"));
+    const { stdout, stderr } = await convert("partial.jsonl", "-o", "-");
+    const log = stderr.toString();
+    assert.match(log, expected);
+    assert.equal(log.match(/Incomplete import/g)?.length, 1);
+    assert.ok(log.indexOf("Incomplete import") < log.indexOf("Rendering PDF"));
+    assert.doesNotMatch(log, /HIDDENMARK|made_up|FIRSTMARK|LASTMARK|TypeError/);
+    const text = pageText(stdout);
+    assert.match(text, /Incomplete import.*USERFIRSTMARK.*ASSISTANTLASTMARK/);
+    assert.doesNotMatch(text, /HIDDENMARK/);
+  }
+});
+
+test("one bounded warning counts parent and enabled child losses only", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const sub = join(dir, "first", "subagents");
+  await mkdir(sub, { recursive: true });
+  const mixed = message("assistant", [null, { type: "text", text: "CHILDMARK" }, { type: "unknown" }]);
+  await writeFile(join(sub, "private.jsonl"), "\n" + mixed + "\n{bad");
+  await writeFile(join(dir, "first.jsonl"), message("user", "PARENTMARK") + "\n{bad".repeat(100));
+  const { stderr } = await convert("first.jsonl", "-o", "partial.pdf");
+  const log = stderr.toString();
+  assert.equal(log.match(/Incomplete import/g)?.length, 1);
+  assert.match(log, /101 malformed lines and 2 unsupported blocks/);
+  assert.match(log, /sub-agent 1 line 2/);
+  const warning = log.split("\n").find((line) => line.includes("Incomplete import"))!;
+  assert.doesNotMatch(warning, /private|unknown|bad/);
+  assert.equal(warning.match(/line \d+/g)?.length, 5);
+  assert.ok(warning.length < 250);
+  assert.match(pageText(await readFile(join(dir, "partial.pdf"))), /Incomplete import.*PARENTMARK.*CHILDMARK/);
+
+  const clean = [
+    '{"type":"ai-title","aiTitle":"Demo"}', '{"type":"file-history-snapshot"}',
+    '{"type":"progress"}', '{"type":"queue-operation"}', "",
+    message("assistant", [{ type: "thinking", thinking: "THOUGHT" }]), message("user", "PARENTMARK"),
+  ];
+  await writeFile(join(dir, "first.jsonl"), clean.join("\n"));
+  for (const flags of [["--no-subagents", "--no-thinking"], ["--subagents-mode=none", "--compact"]]) {
+    const result = await convert("first.jsonl", ...flags, "-o", "-");
+    const text = pageText(result.stdout);
+    assert.match(text, /PARENTMARK/);
+    assert.doesNotMatch(text + result.stderr.toString(), /Incomplete import|CHILDMARK|THOUGHT/);
+  }
+});
+
+test("empty and filtered imports fail before writing to a file or stdout", async (t) => {
+  const { dir, convert } = await fixture(t);
+  await writeFile(join(dir, "keep.pdf"), "original");
+  const thinking = message("assistant", [{ type: "thinking", thinking: "HIDDENMARK" }]);
+  for (const [input, flags, reason] of [
+    ['{"type":"ai-title","aiTitle":"HIDDENMARK"}', [], /No exportable turns/],
+    ['{"type":"HIDDENMARK"', ["--agent", "claude-code"], /1 malformed line .*line 1/],
+    [thinking, ["--compact"], /excluded by filters/],
+    [thinking, ["--no-thinking"], /excluded by filters/],
+  ] as const) {
+    await writeFile(join(dir, "empty.jsonl"), input);
+    for (const out of ["-", "new.pdf", "keep.pdf"]) {
+      await assert.rejects(convert("empty.jsonl", ...flags, "-o", out), (error: Error & { code: number; stdout: Buffer; stderr: Buffer }) => {
+        assert.equal(error.code, 4);
+        assert.equal(error.stdout.length, 0);
+        assert.match(error.stderr.toString(), reason);
+        assert.doesNotMatch(error.stderr.toString(), /Rendering|HIDDENMARK/);
+        return true;
+      });
+    }
+  }
+  assert.equal(await readFile(join(dir, "keep.pdf"), "utf8"), "original");
+  assert.deepEqual((await readdir(dir)).sort(), ["empty.jsonl", "first.jsonl", "keep.pdf", "second.jsonl"]);
+});
+
+test("a child with no readable turns cannot make an empty parent exportable", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const sub = join(dir, "parent", "subagents");
+  await mkdir(sub, { recursive: true });
+  await writeFile(join(dir, "parent.jsonl"), '{"type":"ai-title","aiTitle":"Demo"}');
+  await writeFile(join(sub, "child.jsonl"), "{broken");
+  await assert.rejects(convert("parent.jsonl"), { code: 4 });
+  assert.ok(!(await readdir(dir)).some((name) => name.endsWith(".pdf")));
+});
 
 function unknownOption(command: "convert" | "list") {
   return (error: Error & { code: number; stdout: Buffer; stderr: Buffer }) => {
