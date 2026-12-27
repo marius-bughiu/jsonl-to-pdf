@@ -93,6 +93,7 @@ export const convertCommand = defineCommand({
       log.dim(`  → current session: ${display(cur.sessionId)}`);
     }
 
+    const interactive = !filePath;
     if (!filePath) {
       if (args.output === "-") {
         fail(ExitCode.BadArgs, "Provide an input file or --current when writing a PDF to stdout.");
@@ -105,7 +106,7 @@ export const convertCommand = defineCommand({
 
     const abs = resolve(filePath);
     if (!existsSync(abs)) {
-      fail(ExitCode.FileNotFound, `File not found: ${display(abs)}`);
+      fail(ExitCode.FileNotFound, interactive ? "Selected session no longer exists." : `File not found: ${display(abs)}`);
     }
 
     const adapter = args.agent
@@ -121,11 +122,15 @@ export const convertCommand = defineCommand({
     const compact = Boolean(args.compact);
     const includeThinking = args.thinking === true && !compact;
 
-    log.info(`Parsing ${display(basename(abs))} (${adapter.id})…`);
+    log.info(`Parsing ${interactive ? "selected session" : display(basename(abs))} (${adapter.id})…`);
     const conv = await adapter.load(abs, {
       includeSubagents,
       includeThinking,
       redact: doRedact,
+    }).catch((error: unknown) => {
+      // Filesystem errors can contain the original path, including a masked ID.
+      if (interactive) fail(ExitCode.ParseError, "Could not read the selected session.");
+      throw error;
     });
     if (conv.importLoss) warnImportLoss(conv.importLoss);
     if (!conv.turns.length) {
