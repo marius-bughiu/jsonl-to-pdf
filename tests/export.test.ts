@@ -684,6 +684,43 @@ test("the documented stdout forms emit only PDF bytes and leave no file behind",
   assert.deepEqual((await readdir(dir)).sort(), ["first.jsonl", "second.jsonl"]);
 });
 
+test("the printed path opens the new masked PDF through a directory link and ..", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const child = join(dir, "reports", "child");
+  await mkdir(child, { recursive: true });
+  await symlink(child, join(dir, "linked"), "junction");
+
+  // Windows collapses .. before traversing the junction. POSIX follows the link first.
+  const other = process.platform === "win32" ? "reports/result.pdf" : "result.pdf";
+  await convert("first.jsonl", "-o", other);
+  const original = await readFile(join(dir, other));
+
+  const token = "ghp_" + "SyntheticMarker".repeat(2);
+  await writeFile(join(dir, "second.jsonl"), message("user", "SECOND " + token));
+  const output = "linked/../result.pdf";
+  const { stdout } = await convert("second.jsonl", "--redact", "-o", output);
+  const reported = stdout.toString().trim();
+  assert.ok(isAbsolute(reported));
+  // join() would erase the traversal we want to check.
+  assert.equal(await realpath(reported), await realpath(`${dir}/${output}`));
+  const text = pageText(await readFile(reported));
+  assert.match(text, /SECOND \[redacted:github-token\]/);
+  assert.ok(!text.includes(token));
+  assert.deepEqual(await readFile(join(dir, other)), original);
+});
+
+test("stdin keeps the requested directory alias when normalizing .. is safe", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const reports = join(dir, "reports");
+  await mkdir(join(reports, "child"), { recursive: true });
+  await symlink(reports, join(dir, "linked"), "junction");
+  const pipe = convert("--stdin", "--output", "linked/child/../stdin.pdf");
+  pipe.child.stdin!.end(message("user", "FROMSTDIN"));
+  const reported = (await pipe).stdout.toString().trim();
+  assert.ok(isAbsolute(reported) && reported.endsWith(join("linked", "stdin.pdf")));
+  assert.match(pageText(await readFile(reported)), /FROMSTDIN/);
+});
+
 test("a named export never overwrites a source, alias or existing PDF", async (t) => {
   const { dir, convert } = await fixture(t);
   const source = join(dir, "first.jsonl");

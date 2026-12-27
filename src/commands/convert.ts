@@ -1,6 +1,7 @@
 import { defineCommand } from "citty";
 import { existsSync } from "node:fs";
-import { basename, resolve } from "node:path";
+import { realpath, stat } from "node:fs/promises";
+import { basename, isAbsolute, resolve } from "node:path";
 import { detectAdapter, getAdapter } from "../adapters/registry.js";
 import { StreamInput } from "../parser/jsonl-stream.js";
 import { renderToPdf } from "../render/pdf.js";
@@ -177,9 +178,30 @@ export const convertCommand = defineCommand({
     });
     // A generated filename can contain the first message. Keep it off stderr.
     log.success(args.output ? `Wrote ${display(out)}` : "Wrote PDF.");
-    process.stdout.write(`${resolve(out)}\n`);
+    process.stdout.write(`${await savedPath(out)}\n`);
   },
 });
+
+async function savedPath(path: string): Promise<string> {
+  // POSIX follows directory links before interpreting "..". resolve() does the reverse.
+  const absolute = resolve(path);
+  if (process.platform === "win32" || !path.includes("/../")) return absolute;
+
+  try {
+    const saved = await stat(path, { bigint: true });
+    const matches = async (candidate: string) => {
+      const file = await stat(candidate, { bigint: true }).catch(() => undefined);
+      return file?.dev === saved.dev && file.ino === saved.ino;
+    };
+    if (await matches(absolute)) return absolute;
+    // Older Bun versions also collapse ".." in realpath(). Check the result.
+    const canonical = await realpath(path);
+    if (canonical !== absolute && await matches(canonical)) return canonical;
+  } catch {
+    // A failed lookup must not turn a completed export into a write error.
+  }
+  return isAbsolute(path) ? path : `${process.cwd()}/${path}`;
+}
 
 function sanitizeFilename(s: string): string {
   return (
