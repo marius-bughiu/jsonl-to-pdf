@@ -365,7 +365,7 @@ function renderCover(doc: Doc, theme: Theme, conv: NormalizedConversation): void
   doc.y += 6;
   doc.font("body").fontSize(theme.fontSize.small).fillColor(p.muted);
   const meta: string[] = [];
-  meta.push(`agent: ${conv.agent}`);
+  if (conv.agent) meta.push(`agent: ${conv.agent}`);
   if (conv.model) meta.push(`model: ${conv.model}`);
   if (conv.cwd) meta.push(`cwd: ${conv.cwd}`);
   if (conv.gitBranch) meta.push(`branch: ${conv.gitBranch}`);

@@ -1,6 +1,8 @@
 import type { NormalizedConversation } from "../model/ir.js";
 
 export interface AdapterOptions {
+  /** Only masked parent dialogue, without source metadata or child reads. */
+  review?: boolean;
   includeSubagents?: boolean;
   includeThinking?: boolean;
   redact?: boolean;

@@ -66,7 +66,32 @@ jsonl-to-pdf convert session.jsonl -o - | lp
 jsonl-to-pdf list
 ```
 
-### Flags
+### Review a text-only excerpt before sharing
+
+First run `jsonl-to-pdf --help` and check that **review** appears under **COMMANDS**. Then run `jsonl-to-pdf review --help` and look for the required `--output` option. If either is missing, stop. Older builds can share the same version number and silently ignore unknown flags. Never use `convert --review`.
+
+```bash
+jsonl-to-pdf review session.jsonl -o excerpt.pdf
+```
+
+`review` reads one local Claude Code file and writes to a new path you choose. It never opens the picker, reads child sessions, derives a filename or writes PDF bytes to stdout. It keeps top-level user and assistant text in order and applies the same masking as `--redact`. The **Conversation excerpt** omits thinking, tool calls and results, images, attachments, system records and source metadata, including in PDF properties.
+
+**Read the remaining text and check the filename before sharing.** Messages can quote tool output, paths, personal details or secrets that masking misses. Skipped malformed lines or unsupported blocks produce an **Incomplete import** warning. If no review text survives, the command exits with code 4 and writes nothing.
+
+Try this in an empty directory with no session history. The example creates two messages and refuses to replace an existing input.
+
+```bash
+node -e '
+  const lines = [
+    ["user", "What changed?"],
+    ["assistant", "The draft now includes a summary."]
+  ].map(([role, content]) => JSON.stringify({type: role, sessionId: "demo", message: {role, content}}))
+  require("node:fs").writeFileSync("demo.jsonl", lines.join("\n"), {flag: "wx"})
+'
+jsonl-to-pdf review demo.jsonl --output demo.pdf
+```
+
+### Conversion flags
 
 | Flag | What it does |
 |---|---|
@@ -79,7 +104,7 @@ jsonl-to-pdf list
 | `--redact` | Mask recognized patterns for AWS keys, GitHub tokens, OpenAI/Anthropic keys, `Bearer` headers, Slack tokens and private keys. |
 | `--agent <id>` | Force the adapter (default: auto-detect). |
 
-Run `jsonl-to-pdf --help` for the full list.
+Run `jsonl-to-pdf convert --help` for the full list.
 
 ---
 
@@ -136,9 +161,9 @@ jsonl-to-pdf list --json |
 jsonl-to-pdf convert session.jsonl -o - | lp
 ```
 
-**Prepare a copy for review before sharing.**
+**Shorten a full export while retaining tools and images.**
 ```bash
-jsonl-to-pdf convert session.jsonl --redact --compact --no-subagents -o review.pdf
+jsonl-to-pdf convert session.jsonl --redact --compact --no-subagents -o compact.pdf
 ```
 
 `--redact` masks recognized patterns in text, including titles, metadata and generated filenames. It can miss secrets, personal details and paths. It leaves images and your chosen output path unchanged. Review the PDF, its document properties and filename before sending it to anyone.

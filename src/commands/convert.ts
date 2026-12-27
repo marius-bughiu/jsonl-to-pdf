@@ -5,7 +5,7 @@ import { detectAdapter, getAdapter } from "../adapters/registry.js";
 import { renderToPdf } from "../render/pdf.js";
 import { writeExport } from "./output.js";
 import { ExitCode, fail } from "../utils/exit.js";
-import { log } from "../utils/log.js";
+import { log, warnImportLoss } from "../utils/log.js";
 import { redact } from "../utils/redact.js";
 import { pickSession } from "../interactive/picker.js";
 import { findCurrentSession } from "../discovery/sessions.js";
@@ -127,15 +127,7 @@ export const convertCommand = defineCommand({
       includeThinking,
       redact: doRedact,
     });
-    if (conv.importLoss) {
-      const { malformedLines, unsupportedBlocks, locations } = conv.importLoss;
-      const counts = [
-        malformedLines && `${malformedLines} malformed line${malformedLines === 1 ? "" : "s"}`,
-        unsupportedBlocks && `${unsupportedBlocks} unsupported block${unsupportedBlocks === 1 ? "" : "s"}`,
-      ].filter(Boolean);
-      const sample = malformedLines + unsupportedBlocks > locations.length ? "e.g. " : "";
-      log.warn(`Incomplete import. Skipped ${counts.join(" and ")} (${sample}${locations.join(", ")}).`);
-    }
+    if (conv.importLoss) warnImportLoss(conv.importLoss);
     if (!conv.turns.length) {
       if (conv.filteredThinking) {
         fail(ExitCode.ParseError, "All exportable content was excluded by filters. Try without --no-thinking or --compact.");

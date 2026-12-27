@@ -1,4 +1,5 @@
 import pc from "picocolors";
+import type { ImportLoss } from "../model/ir.js";
 
 export const log = {
   info(msg: string) {
@@ -17,3 +18,13 @@ export const log = {
     process.stderr.write(`${pc.dim(msg)}\n`);
   },
 };
+
+export function warnImportLoss(loss: ImportLoss) {
+  const { malformedLines, unsupportedBlocks, locations } = loss;
+  const counts = [
+    malformedLines && `${malformedLines} malformed line${malformedLines === 1 ? "" : "s"}`,
+    unsupportedBlocks && `${unsupportedBlocks} unsupported block${unsupportedBlocks === 1 ? "" : "s"}`,
+  ].filter(Boolean);
+  const sample = malformedLines + unsupportedBlocks > locations.length ? "e.g. " : "";
+  log.warn(`Incomplete import. Skipped ${counts.join(" and ")} (${sample}${locations.join(", ")}).`);
+}
