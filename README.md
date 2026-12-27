@@ -6,39 +6,46 @@
 [![downloads](https://img.shields.io/npm/dm/jsonl-to-pdf.svg)](https://www.npmjs.com/package/jsonl-to-pdf)
 [![license](https://img.shields.io/npm/l/jsonl-to-pdf.svg)](./LICENSE)
 
-Every conversation you have with Claude Code lives as a `.jsonl` file deep inside `~/.claude/projects/`. **`jsonl-to-pdf`** turns those into PDFs you can read, share, archive, attach to a PR, or hand to a teammate over Slack.
-
-```
-$ jsonl-to-pdf
-◆ Project   C:\S\my-app
-◆ Filter by title or ID (Enter for all)   billing
-◆ Session   Refactor the billing module to use Stripe webhooks  · 2h ago · 412KB
-◆ Include sub-agent conversations? › Yes
-
-✓ Wrote refactor-the-billing-module-to-use-stripe-webhooks.pdf
-```
-
-That's it. Pick a session, get a PDF. Sub-agents nested inline, code blocks rendered properly, page-breaks that don't tear in the middle of a token.
-
----
+**`jsonl-to-pdf`** turns Claude Code `.jsonl` files into PDFs with formatted code blocks and nested sub-agent conversations.
 
 ## Make your first PDF
 
-On macOS, Linux or Windows, use [Node.js](https://nodejs.org/) 18 or newer with npm. Run this command to check that the CLI starts without opening any conversations. The first run may prompt you to download [jsonl-to-pdf from npm](https://www.npmjs.com/package/jsonl-to-pdf).
+Try a **full local export** with two made-up messages and no Claude Code history. Use [Node.js](https://nodejs.org/) 18 or newer with npm. The first run may prompt you to download [jsonl-to-pdf from npm](https://www.npmjs.com/package/jsonl-to-pdf).
+
+Run the whole block in Bash or zsh (Git Bash on Windows). It creates a fresh `pdf-demo` directory and stops if that name is taken. For another run, start in a different directory. **npm 1.0.3 can overwrite existing files.**
 
 ```bash
-npx jsonl-to-pdf --help
+mkdir pdf-demo && cd ./pdf-demo &&
+node -e '
+  const lines = [
+    ["user", "What changed?"],
+    ["assistant", "The draft now includes a summary."]
+  ].map(([role, content]) => JSON.stringify({
+    type: role, sessionId: "demo", message: {role, content}
+  }))
+  require("node:fs").writeFileSync(
+    "demo.jsonl", lines.join("\n"), {flag: "wx"}
+  )
+' &&
+npx jsonl-to-pdf convert demo.jsonl -o demo.pdf
 ```
 
-Run `npx jsonl-to-pdf` to pick a Claude Code session. If you already have a log, replace `session.jsonl` with its path and choose a new output filename.
+Open `demo.pdf` at the printed path. Both npm 1.0.3 and `main` show these messages on one page.
+
+```text
+USER
+What changed?
+ASSISTANT
+The draft now includes a summary.
+```
+
+Run `npx jsonl-to-pdf --help` to check the CLI without opening any conversations. For an existing log, replace `session.jsonl` with its path and choose an unused output path separate from the log.
 
 ```bash
 npx jsonl-to-pdf convert session.jsonl -o session.pdf
 ```
 
-> Version 1.0.3 can overwrite existing files and include content you asked to hide. Keep the original log separate and review the PDF before sharing.
-
-You can also launch the picker with `bunx jsonl-to-pdf` or `pnpm dlx jsonl-to-pdf`.
+Full exports can include thinking, tool output, images and child sessions. [Check for `review` before sharing](#review-a-text-only-excerpt-before-sharing).
 
 ## Install for regular use
 
@@ -47,58 +54,54 @@ npm install --global jsonl-to-pdf
 j2pdf --help
 ```
 
-The package installs both `jsonl-to-pdf` and its short alias `j2pdf`. Either name works in the examples below.
+The package installs both `jsonl-to-pdf` and its short alias `j2pdf`. For examples marked **main**, [build from source](#contributing) and use `node /path/to/jsonl-to-pdf/dist/cli.js` in place of `jsonl-to-pdf`.
 
 ---
 
 ## Usage
 
+The picker needs existing sessions. With no history, use the [first PDF example](#make-your-first-pdf).
+
+**npm 1.0.3** reads session titles across projects before you choose a project. It has no title filter and can overwrite a PDF with the same name. Launch the picker in an empty directory.
+
 ```bash
-# interactive: pick a project, then a session, then go
+# pick a project and session from your Claude Code history
 jsonl-to-pdf
-
-# or aim it at a specific file
-jsonl-to-pdf convert ~/.claude/projects/C--S-my-app/abc-123.jsonl
-
-# pipe to a PDF reader, printer, or anywhere
-jsonl-to-pdf convert session.jsonl -o - | lp
 
 # list every Claude Code session on this machine
 jsonl-to-pdf list
 ```
 
-The picker lists projects from file metadata and reads titles only for the project you choose. Press Enter to see all its sessions, newest first, or type part of a title or session ID. Matching ignores case. If nothing matches, you can try again without rereading the files.
+You can also launch the picker with `npx jsonl-to-pdf`, `bunx jsonl-to-pdf` or `pnpm dlx jsonl-to-pdf`.
 
-Identical rows include an ID suffix. With `--redact`, the picker hides what you type and matches against masked titles and IDs. If two IDs look the same after masking, the picker numbers the choices.
+**main** lists projects from file metadata and reads titles only for the project you choose. Press Enter to see all its sessions, newest first, or type part of a title or session ID. Matching ignores case. If nothing matches, you can try again without rereading the files.
+
+On **main**, identical rows include an ID suffix. With `--redact`, the picker hides what you type and matches against masked titles and IDs. If two IDs look the same after masking, the picker numbers the choices.
 
 ### Review a text-only excerpt before sharing
 
-First run `jsonl-to-pdf --help` and check that **review** appears under **COMMANDS**. Then run `jsonl-to-pdf review --help` and look for the required `--output` option. If either is missing, stop. Older builds can share the same version number and silently ignore unknown flags. Never use `convert --review`.
+Both npm 1.0.3 and **main** report `1.0.3`. Check the same CLI you plan to use for the export.
+
+1. Run `jsonl-to-pdf --help` and find `review` under **COMMANDS**.
+2. Run `jsonl-to-pdf review --help`. Check that **USAGE** names `jsonl-to-pdf review` and that `--output` is marked **(required)**.
+
+**If either check fails, stop before sharing.** npm 1.0.3 lacks `review` and shows `convert` help with a successful exit code. Never use `convert --review`. Older builds can silently ignore unknown flags.
+
+On **main**, run this in the first example's `pdf-demo` directory to create a separate text-only excerpt.
 
 ```bash
-jsonl-to-pdf review session.jsonl -o excerpt.pdf
+jsonl-to-pdf review demo.jsonl -o excerpt.pdf
 ```
 
 `review` reads one local Claude Code file and writes to a new path you choose. It never opens the picker, reads child sessions, derives a filename or writes PDF bytes to stdout. It keeps top-level user and assistant text in order and applies the same masking as `--redact`. The **Conversation excerpt** omits thinking, tool calls and results, images, attachments, system records and source metadata, including in PDF properties.
 
 **Read the remaining text and check the filename before sharing.** Messages can quote tool output, paths, personal details or secrets that masking misses. Skipped malformed lines or unsupported blocks produce an **Incomplete import** warning. If no review text survives, the command exits with code 4 and writes nothing.
 
-Try this in an empty directory with no session history. The example creates two messages and refuses to replace an existing input.
-
-```bash
-node -e '
-  const lines = [
-    ["user", "What changed?"],
-    ["assistant", "The draft now includes a summary."]
-  ].map(([role, content]) => JSON.stringify({type: role, sessionId: "demo", message: {role, content}}))
-  require("node:fs").writeFileSync("demo.jsonl", lines.join("\n"), {flag: "wx"})
-'
-jsonl-to-pdf review demo.jsonl --output demo.pdf
-```
-
 ### Conversion flags
 
-| Flag | What it does |
+**npm 1.0.3** can replace existing files. With `-o -` it writes a PDF to disk and prints its path. It can ignore `--no-thinking` and `--no-subagents`, and `--redact` can leave sensitive text in titles, metadata and filenames.
+
+| Flag | What it does on main |
 |---|---|
 | `-o, --output <path>` | Choose a new file, or use `-` to pipe the PDF to stdout with a file or `--current`. An existing path returns an error. |
 | `--no-subagents` | Skip the conversations of any sub-agents the main agent spawned. |
@@ -116,7 +119,7 @@ Run `jsonl-to-pdf convert --help` for the full list.
 ## Why
 
 - **Archive.** Conversations get rotated and forgotten. A PDF survives.
-- **Share.** Drop one in a doc, attach to a PR, send a teammate the receipts.
+- **Share.** Attach a checked text-only excerpt to a PR.
 - **Review.** Read your AI work the way you read code review — at a desk, on a flight, on paper.
 - **Audit.** Review what the conversation log records about messages, tool calls and results.
 - **Learn.** Hand juniors a real session as study material instead of a generic tutorial.
@@ -134,15 +137,17 @@ By default, `jsonl-to-pdf` includes the following content from supported Claude 
 - Image attachments, embedded inline
 - **Sub-agents** — when the main agent spawned a `Task`/`Agent`, that whole sub-conversation is rendered nested at the right place. Recursive. Sub-agents that spawn sub-agents work too.
 
-For a shorter export, `--compact` hides thinking blocks and trims long tool input and output. Use `--no-subagents` to omit nested conversations. The parent session still includes its own prompts, tool calls and results, which can repeat information from a child.
+On **main**, `--compact` hides thinking blocks and trims long tool input and output. Use `--no-subagents` to omit nested conversations. The parent session still includes its own prompts, tool calls and results, which can repeat information from a child.
 
-When the CLI skips malformed JSON lines or unsupported message blocks, it reports counts and up to five example locations on stderr. This includes errors in any sub-agents you import. If readable turns remain, the export succeeds and the PDF cover says **Incomplete import**.
+When **main** skips malformed JSON lines or unsupported message blocks, it reports counts and up to five example locations on stderr. This includes errors in any sub-agents you import. If readable turns remain, the export succeeds and the PDF cover says **Incomplete import**.
 
-If there are no turns to export, the CLI exits with code 4 and leaves stdout and existing files untouched. If your filters removed all the content, try again without those filters.
+If there are no turns to export, **main** exits with code 4 and leaves stdout and existing files untouched. If your filters removed all the content, try again without those filters.
 
 ---
 
 ## Recipes
+
+**Use these recipes only on main.** On npm 1.0.3, repeated titles can overwrite files, `-o -` pipes a path to `lp` and the compact recipe can still include child messages.
 
 **Batch convert your last week.**
 
@@ -152,13 +157,6 @@ With no `-o`, each export prints its absolute path. Repeated titles get separate
 jsonl-to-pdf list --json |
   jq -r '.[] | select(.modifiedAt > "2026-04-22") | .filePath' |
   while IFS= read -r f; do jsonl-to-pdf convert "$f" || exit 1; done
-```
-
-**Attach as a CI artifact.**
-```yaml
-- run: npx -y jsonl-to-pdf convert "$CLAUDE_SESSION_FILE" -o session.pdf
-- uses: actions/upload-artifact@v4
-  with: { name: claude-session, path: session.pdf }
 ```
 
 **Print to your default printer.**
@@ -171,7 +169,7 @@ jsonl-to-pdf convert session.jsonl -o - | lp
 jsonl-to-pdf convert session.jsonl --redact --compact --no-subagents -o compact.pdf
 ```
 
-`--redact` masks recognized patterns in text, including titles, metadata and generated filenames. It can miss secrets, personal details and paths. It leaves images and your chosen output path unchanged. Review the PDF, its document properties and filename before sending it to anyone.
+On **main**, `--redact` masks recognized patterns in text, including titles, metadata and generated filenames. It can miss secrets, personal details and paths. It leaves images and your chosen output path unchanged. **Check the text, images, document properties and filename by hand before sharing.**
 
 ---
 
