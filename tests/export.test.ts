@@ -40,7 +40,7 @@ function assertPdf(bytes: Buffer) {
 
 // Follow PDFKit's page streams (not images or document properties). Each
 // embedded font maps its own subset IDs to UTF-16BE through a ToUnicode CMap.
-function pageLines(pdf: Buffer) {
+function positionedLines(pdf: Buffer) {
   assertPdf(pdf);
   const raw = pdf.toString("latin1");
   function object(id: string) {
@@ -67,17 +67,22 @@ function pageLines(pdf: Buffer) {
   const pages = Array.from(raw.matchAll(/\/Contents (\d+) 0 R/g));
   assert.ok(pages.length);
   return pages.flatMap(([, id]) =>
-    Array.from(stream(id).matchAll(/\/(F\d+) [\d.]+ Tf([\s\S]*?)ET/g), ([, name, line]) => {
+    Array.from(stream(id).matchAll(/(?: ([-\d.]+) Tm\s+)?\/(F\d+) [\d.]+ Tf([\s\S]*?)ET/g), ([, y, name, line]) => {
       const map = fonts.get(name);
       assert.ok(map);
       // Kerning can split one line across many hex strings.
-      return Array.from(line.matchAll(/<([\da-f]+)>/gi), ([, hex]) =>
+      const text = Array.from(line.matchAll(/<([\da-f]+)>/gi), ([, hex]) =>
         hex.replace(/[\da-f]{4}/gi, (code) => {
           const value = map[parseInt(code, 16)];
           assert.ok(value && value !== "\0", "unmapped glyph");
           return value;
         })).join("");
+      return { text, y: Number(y) };
     }));
+}
+
+function pageLines(pdf: Buffer) {
+  return positionedLines(pdf).map((line) => line.text);
 }
 
 function pageText(pdf: Buffer) {
@@ -175,6 +180,66 @@ test("embedded faces wrap long words and tool output, and review ignores private
   const pdf = await readFile(join(dir, "clean.pdf"));
   assert.equal(property(pdf, "Title"), "Conversation excerpt");
   assert.equal(pageText(pdf), "Conversation excerptturns: 1USERBucurești [redacted:github-token]" + "Ж".repeat(65));
+});
+
+test("wrapped tool results keep whole paths and identifiers searchable in all three exports", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const report = [
+    ["Error: cannot resolve module from ", "packages/billing/src/handlers/createMonthlyStatement.ts"],
+    ["Running integration test suite for billing statement generation: ", "reconcilePendingTransactions"],
+    ["npm test --workspace packages/invoicing -- --runTestsByPath ", "tests/billing/parseInvoice.test.ts"],
+  ];
+  const content = report.map(([prefix, field]) => prefix + field).join("\n");
+  await writeFile(join(dir, "build.jsonl"), [
+    message("user", "Check the build."),
+    message("assistant", [{ type: "tool_use", id: "t", name: "Bash", input: { command: "npm test" } }]),
+    message("user", [{ type: "tool_result", tool_use_id: "t", content }]),
+    message("assistant", "Done."),
+  ].join("\n"));
+
+  for (const flags of [[], ["--dark"], ["--redact", "--compact", "--no-subagents"]]) {
+    const { stdout } = await convert("convert", "build.jsonl", ...flags, "-o", "-");
+    // Joining adjacent lines would hide a split identifier from this check.
+    const lines = pageLines(stdout);
+    assert.deepEqual(lines.slice(lines.indexOf("Result")), ["Result", ...report.flat(), "ASSISTANT", "Done."]);
+  }
+  await convert("review", "build.jsonl", "-o", "excerpt.pdf");
+  assert.deepEqual(pageLines(await readFile(join(dir, "excerpt.pdf"))), [
+    "Conversation excerpt", "turns: 2", "USER", "Check the build.", "ASSISTANT", "Done.",
+  ]);
+});
+
+test("tool output preserves spaces, blank lines and every character of a long field", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const content = "  A  B\n\n" + "x".repeat(100) + "\nEND";
+  await writeFile(join(dir, "spacing.jsonl"), message("user", [{ type: "tool_result", content }]));
+  const { stdout } = await convert("spacing.jsonl", "-o", "-");
+  const lines = positionedLines(stdout).slice(-5);
+  assert.deepEqual(lines.map((line) => line.text), ["Result", "  A  B", "x".repeat(83), "x".repeat(17), "END"]);
+  // PDFKit emits no text for the blank line. Its gap is two line heights.
+  const [, first, long, rest] = lines;
+  assert.ok(Math.abs((first.y - long.y) - 2 * (long.y - rest.y)) < 0.001);
+});
+
+test("only tool results prefer whitespace, including masked errors in narrower boxes", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const prefix = "  " + "a".repeat(65) + "  ";
+  const input = prefix + "unchangedToolInput";
+  const token = "ghp_" + "SyntheticMarker".repeat(2);
+  // The error box fits 81 columns. The acute accent belongs to the last letter.
+  const accented = "b".repeat(80) + "q\u0301";
+  await writeFile(join(dir, "error.jsonl"), [
+    message("assistant", [{ type: "tool_use", id: "t", name: "Bash", input }]),
+    message("user", [{ type: "tool_result", tool_use_id: "t", is_error: true,
+      content: prefix + token + "  " + accented + "\n" + accented + "tail" }]),
+  ].join("\n"));
+  const { stdout, stderr } = await convert("error.jsonl", "--redact", "-o", "-");
+  assert.doesNotMatch(stderr.toString(), /SyntheticMarker|Unsupported characters/);
+  const lines = pageLines(stdout);
+  assert.deepEqual(lines.slice(lines.indexOf("Tool: Bash")), [
+    "Tool: Bash", input.slice(0, 83), input.slice(83), "SYSTEM", "Result (error)",
+    prefix, "[redacted:github-token]  ", accented, accented, "tail",
+  ]);
 });
 
 test("generated filenames stay off stderr when the message contains unsupported text", async (t) => {

@@ -47,14 +47,14 @@ export function contentWidth(theme: Theme): number {
 
 // Find each hard break without caching the layout of every prefix of a long
 // token in PDFKit. Keep an accented letter and its remaining marks together.
-function hardWrap(doc: Doc, text: string, maxWidth: number): string[] {
+function hardWrap(doc: Doc, text: string, maxWidth: number, preferWhitespace = false): string[] {
   const chars = text.match(/\P{M}\p{M}*|\p{M}+/gu) ?? [];
-  const lines: string[] = [];
-  for (let start = 0; start < chars.length;) {
+  function fittingEnd(start: number): number {
     const prefix = (end: number) => chars.slice(start, end).join("");
     let low = start + 1;
     let high = Math.min(start + 64, chars.length);
-    while (high < chars.length && doc.widthOfString(prefix(high)) <= maxWidth) {
+    while (doc.widthOfString(prefix(high)) <= maxWidth) {
+      if (high === chars.length) return high;
       low = high;
       high = Math.min(high + (high - start), chars.length);
     }
@@ -63,22 +63,39 @@ function hardWrap(doc: Doc, text: string, maxWidth: number): string[] {
       if (doc.widthOfString(prefix(mid)) <= maxWidth) low = mid;
       else high = mid - 1;
     }
-    lines.push(prefix(low));
-    start = low;
+    return low;
+  }
+
+  const lines: string[] = [];
+  const isSpace = (ch: string) => /\s/u.test(ch);
+  for (let start = 0; start < chars.length;) {
+    let end = fittingEnd(start);
+    if (preferWhitespace && end < chars.length && !isSpace(chars[end])) {
+      let fieldStart = end;
+      while (fieldStart > start && !isSpace(chars[fieldStart - 1])) fieldStart--;
+      if (fieldStart > start && fieldStart < end) {
+        // Back up only if the field ends on a fresh line. Limit the lookahead
+        // to that line even for very long tokens, keeping all spaces intact.
+        const nextEnd = fittingEnd(fieldStart);
+        if (nextEnd === chars.length || chars.slice(end, nextEnd + 1).some(isSpace)) end = fieldStart;
+      }
+    }
+    lines.push(chars.slice(start, end).join(""));
+    start = end;
   }
   return lines;
 }
 
-/** Wrap prose at word boundaries and code at the last character that fits. */
-function wrap(doc: Doc, text: string, maxWidth: number, code: boolean): string[] {
+function wrap(doc: Doc, text: string, maxWidth: number, mode: "prose" | "code" | "toolResult"): string[] {
   const out: string[] = [];
   for (const para of printableText(doc, text).split("\n")) {
-    if (!para || doc.widthOfString(para) <= maxWidth) {
+    // Tool output can contain very long fields. Let the bounded search measure them.
+    if (!para || (mode !== "toolResult" && doc.widthOfString(para) <= maxWidth)) {
       out.push(para);
       continue;
     }
-    if (code) {
-      for (const line of hardWrap(doc, para, maxWidth)) out.push(line);
+    if (mode !== "prose") {
+      for (const line of hardWrap(doc, para, maxWidth, mode === "toolResult")) out.push(line);
       continue;
     }
     let line = "";
@@ -172,7 +189,7 @@ export function flowProse(
 ): void {
   const innerWidth = box.width - box.paddingX * 2 - (style.textIndent ?? 0) - (style.leftRuleWidth ?? 0);
   setFont(doc, style);
-  const lines = wrap(doc, text, innerWidth, false);
+  const lines = wrap(doc, text, innerWidth, "prose");
   drawLines(doc, theme, box, style, lines);
 }
 
@@ -182,10 +199,11 @@ export function flowCode(
   box: Box,
   style: TextStyle,
   text: string,
+  mode: "code" | "toolResult" = "code",
 ): void {
   const innerWidth = box.width - box.paddingX * 2 - (style.textIndent ?? 0) - (style.leftRuleWidth ?? 0);
   setFont(doc, style);
-  const lines = wrap(doc, text, innerWidth, true);
+  const lines = wrap(doc, text, innerWidth, mode);
   drawLines(doc, theme, box, style, lines);
 }
 
