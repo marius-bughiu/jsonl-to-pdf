@@ -21,7 +21,7 @@ export interface RenderOptions {
 
 const COMPACT_TOOL_LINES = 30;
 
-function rolePill(doc: Doc, theme: Theme, role: Turn["role"], indent = 0): void {
+function rolePill(doc: Doc, theme: Theme, role: Turn["role"], indent = 0): number {
   const palette = theme.palette;
   const text =
     role === "user" ? "USER" : role === "assistant" ? "ASSISTANT" : "SYSTEM";
@@ -43,15 +43,7 @@ function rolePill(doc: Doc, theme: Theme, role: Turn["role"], indent = 0): void 
   doc.font(fonts.bodyBold).fontSize(theme.fontSize.small).fillColor(fg);
   doc.text(text, x + 6, y + 3, { lineBreak: false });
   doc.y = y + h + 4;
-}
-
-function turnBox(theme: Theme, indent: number): Box {
-  return {
-    x: theme.page.margin + indent,
-    width: contentWidth(theme) - indent,
-    paddingX: 10,
-    paddingY: 8,
-  };
+  return y;
 }
 
 function bareBox(theme: Theme, indent: number): Box {
@@ -146,14 +138,14 @@ interface OpenedImage {
   orientation?: number;
 }
 
-function drawImage(doc: Doc, theme: Theme, data: Buffer, indent: number): void {
+function drawImage(doc: Doc, theme: Theme, data: Buffer, box: Box): void {
   const images = doc as Doc & {
     openImage(data: Buffer): OpenedImage;
     image(src: OpenedImage, x: number, y: number, options: { height: number }): Doc;
   };
   const image = images.openImage(data);
   const { width, height, orientation = 1 } = image;
-  const maxWidth = contentWidth(theme) - indent - 20;
+  const maxWidth = box.width - 20;
   if (![width, height].every((n) => Number.isFinite(n) && n > 0) || maxWidth <= 0) {
     throw new Error("Invalid image dimensions");
   }
@@ -161,9 +153,9 @@ function drawImage(doc: Doc, theme: Theme, data: Buffer, indent: number): void {
   // PDFKit swaps the displayed axes for EXIF orientations 5–8.
   const aspect = orientation > 4 ? height / width : width / height;
   const fittedHeight = Math.min(320, maxWidth / aspect);
-  ensureSpace(doc, theme, fittedHeight + theme.spacing.paragraph);
+  ensureSpace(doc, theme, fittedHeight + theme.spacing.paragraph, box.beforePageBreak);
   const top = doc.y;
-  images.image(image, theme.page.margin + indent, top, { height: fittedHeight });
+  images.image(image, box.x, top, { height: fittedHeight });
   // PDFKit can move the cursor for some orientations. The attachment's
   // regular paragraph spacer follows this image in renderBlocks.
   doc.y = top + fittedHeight;
@@ -180,37 +172,52 @@ export function renderBlocks(
   blocks: Block[],
   opts: RenderOptions,
   depth: number,
+  startY = doc.y,
 ): void {
   const indent = subagentIndent(theme, depth);
   const styles = styleFor(theme);
+  // Draw only the current turn's own content, one page at a time. A child
+  // has its own guide, even when both turns share the maximum indent.
+  function finishGuide(): void {
+    const height = doc.y - startY - 2;
+    if (depth && height > 0) {
+      doc.save();
+      doc.rect(theme.page.margin + indent - 8, startY, 2, height).fill(theme.palette.subagentRule);
+      doc.restore();
+    }
+    startY = theme.page.margin;
+  }
+
+  const plain = { ...bareBox(theme, indent), beforePageBreak: finishGuide };
+  const padded = { ...plain, paddingX: 10, paddingY: 8 };
   let inUnassignedGroup = false;
-  for (const block of blocks) {
+  for (const [i, block] of blocks.entries()) {
     switch (block.kind) {
       case "text": {
-        flowProse(doc, theme, bareBox(theme, indent), styles.body, block.text);
+        flowProse(doc, theme, plain, styles.body, block.text);
         spacer(doc, theme, theme.spacing.paragraph);
         break;
       }
       case "reasoning": {
         if (!opts.includeThinking) break;
-        flowProse(doc, theme, turnBox(theme, indent), styles.reasoning, block.text);
+        flowProse(doc, theme, padded, styles.reasoning, block.text);
         spacer(doc, theme, theme.spacing.paragraph);
         break;
       }
       case "code": {
-        flowCode(doc, theme, turnBox(theme, indent), styles.code, block.text);
+        flowCode(doc, theme, padded, styles.code, block.text);
         spacer(doc, theme, theme.spacing.paragraph);
         break;
       }
       case "toolCall": {
-        flowProse(doc, theme, bareBox(theme, indent), styles.toolHeader, `Tool: ${block.name}`);
+        flowProse(doc, theme, plain, styles.toolHeader, `Tool: ${block.name}`);
         spacer(doc, theme, 2);
         const inputText = stringifyInput(block.input);
         if (inputText.trim()) {
           flowCode(
             doc,
             theme,
-            turnBox(theme, indent),
+            padded,
             { ...styles.toolBody, bg: theme.palette.toolBg },
             maybeTrim(inputText, opts.compact),
           );
@@ -219,14 +226,14 @@ export function renderBlocks(
         break;
       }
       case "toolResult": {
-        flowProse(doc, theme, bareBox(theme, indent),
+        flowProse(doc, theme, plain,
           { ...styles.toolHeader, color: theme.palette.muted }, block.isError ? "Result (error)" : "Result");
         spacer(doc, theme, 2);
         const text = block.output || "(empty)";
         flowCode(
           doc,
           theme,
-          turnBox(theme, indent),
+          padded,
           block.isError ? styles.toolError : styles.toolBody,
           maybeTrim(text, opts.compact),
           "toolResult",
@@ -241,12 +248,12 @@ export function renderBlocks(
               typeof block.data === "string"
                 ? Buffer.from(block.data, "base64")
                 : Buffer.from(block.data);
-            drawImage(doc, theme, buf, indent);
+            drawImage(doc, theme, buf, plain);
           } catch {
             flowProse(
               doc,
               theme,
-              bareBox(theme, indent),
+              plain,
               styles.bodyMuted,
               `[image attachment: ${block.mime}]`,
             );
@@ -255,7 +262,7 @@ export function renderBlocks(
           flowProse(
             doc,
             theme,
-            bareBox(theme, indent),
+            plain,
             styles.bodyMuted,
             `[attachment: ${block.mime}${block.name ? ` (${block.name})` : ""}]`,
           );
@@ -267,7 +274,7 @@ export function renderBlocks(
         flowProse(
           doc,
           theme,
-          bareBox(theme, indent),
+          plain,
           styles.marker,
           `— ${block.label}${block.detail ? `: ${block.detail}` : ""}`,
         );
@@ -280,7 +287,7 @@ export function renderBlocks(
           const reference = opts.subagentMode === "appendix";
           if (!inUnassignedGroup) {
             const heading = reference ? "Unassigned sub-agents (see appendix)" : "Unassigned sub-agents";
-            flowProse(doc, theme, bareBox(theme, indent), styles.toolHeader, heading);
+            flowProse(doc, theme, plain, styles.toolHeader, heading);
             spacer(doc, theme, theme.spacing.paragraph);
             inUnassignedGroup = true;
           }
@@ -291,21 +298,27 @@ export function renderBlocks(
           flowProse(
             doc,
             theme,
-            bareBox(theme, indent),
+            plain,
             styles.bodyMuted,
             `Sub-agent: ${block.agentType ?? "agent"}${block.description ? ` — ${block.description}` : ""} (see appendix)`,
           );
           spacer(doc, theme, theme.spacing.paragraph);
           break;
         }
+        finishGuide();
         renderSubagentInline(doc, theme, block, opts, depth + 1);
+        // A chain of final children needs just one gap before the next block.
+        if (depth === 0 || i + 1 < blocks.length) {
+          spacer(doc, theme, theme.spacing.paragraph + theme.spacing.block);
+        }
+        startY = doc.y;
         break;
       }
       case "custom": {
         flowProse(
           doc,
           theme,
-          bareBox(theme, indent),
+          plain,
           styles.bodyMuted,
           `[${block.adapterId} block]`,
         );
@@ -314,6 +327,7 @@ export function renderBlocks(
       }
     }
   }
+  finishGuide();
 }
 
 function renderSubagentInline(
@@ -333,32 +347,11 @@ function renderSubagentInline(
     badgeText);
   spacer(doc, theme, 4);
 
-  // Recurse turns with a left rule indicator
-  for (const turn of block.conversation.turns) {
-    renderSubagentTurn(doc, theme, turn, opts, depth);
+  for (const [i, turn] of block.conversation.turns.entries()) {
+    if (i > 0) spacer(doc, theme, theme.spacing.paragraph);
+    const top = rolePill(doc, theme, turn.role, subIndent);
+    renderBlocks(doc, theme, turn.blocks, opts, depth, top);
   }
-  spacer(doc, theme, theme.spacing.block);
-}
-
-function renderSubagentTurn(
-  doc: Doc,
-  theme: Theme,
-  turn: Turn,
-  opts: RenderOptions,
-  depth: number,
-): void {
-  const indent = subagentIndent(theme, depth);
-  const startPage = doc.page;
-  const startY = doc.y;
-  rolePill(doc, theme, turn.role, indent);
-  renderBlocks(doc, theme, turn.blocks, opts, depth);
-  // A nested turn can span pages. Never reuse a previous page's coordinates.
-  const top = doc.page === startPage ? startY : theme.page.margin;
-  const ruleX = theme.page.margin + indent - 8;
-  doc.save();
-  doc.rect(ruleX, top, 2, Math.max(2, doc.y - top - 2)).fill(theme.palette.subagentRule);
-  doc.restore();
-  spacer(doc, theme, theme.spacing.paragraph);
 }
 
 export function renderConversation(
