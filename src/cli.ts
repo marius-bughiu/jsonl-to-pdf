@@ -71,7 +71,7 @@ async function run() {
   const { args } = subCommands[name];
   const definitions = typeof args === "function" ? args() : args;
   const options = optionTypes((await definitions) ?? {});
-  let outputSeen = false;
+  let outputCount = 0;
   for (const [i, arg] of before.entries()) {
     if (!arg.startsWith("-") || rootArgs.has(arg)) continue;
     // citty treats everything after --no- (including any '=') as the name.
@@ -81,9 +81,9 @@ async function run() {
       fail(ExitCode.BadArgs, `Unknown option. Run jsonl-to-pdf ${name} --help for supported options.`);
     }
     // citty can silently pick one value when both output aliases are used.
-    if (name === "review" && (key === "-o" || key === "--output")) {
-      if (outputSeen) fail(ExitCode.BadArgs, "Specify exactly one review output path.");
-      outputSeen = true;
+    if (key === "-o" || key === "--output") {
+      outputCount++;
+      if (name === "review" && outputCount > 1) fail(ExitCode.BadArgs, "Specify exactly one review output path.");
     }
     const inline = arg.includes("=");
     // Do not let a missing output path send a private export to another file.
@@ -102,6 +102,8 @@ async function run() {
     process.stdout.write(version + "\n");
     return;
   }
+  // Keep convert help and version available even with conflicting arguments.
+  if (outputCount > 1) fail(ExitCode.BadArgs, "Choose one output. Pass -o or --output only once.");
   await runCommand(main, { rawArgs: argv });
 }
 
