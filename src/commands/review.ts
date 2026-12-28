@@ -37,6 +37,10 @@ export const reviewCommand = defineCommand({
       valueHint: "A..B",
       description: "Keep one inclusive range of visible messages. Count role headings from 1.",
     },
+    toc: {
+      type: "boolean",
+      description: "Add a linked table of contents and page numbers. Number the excerpt from turn 1.",
+    },
     output: {
       type: "string",
       alias: "o",
@@ -78,6 +82,7 @@ export const reviewCommand = defineCommand({
       includeThinking: false,
       subagentMode: "none",
       dark: false,
+      toc: args.toc === true,
       output,
     })).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "EEXIST") fail(ExitCode.BadArgs, "File already exists. Choose a new output path.");

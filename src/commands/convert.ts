@@ -56,6 +56,10 @@ export const convertCommand = defineCommand({
       type: "boolean",
       description: "Dark theme.",
     },
+    toc: {
+      type: "boolean",
+      description: "Add a linked table of contents for main turns and print page numbers.",
+    },
     redact: {
       type: "boolean",
       description: "Redact common secrets (AWS, GitHub, Bearer, etc).",
@@ -98,7 +102,7 @@ export const convertCommand = defineCommand({
       if (args.current === true || (!filePath && args.stdin !== true)) {
         fail(ExitCode.BadArgs, "Provide one file or stdin (-) with --agent codex-exec.");
       }
-      return convertCodexExec(forced, filePath, args.output, args.dark === true);
+      return convertCodexExec(forced, filePath, args.output, args.dark === true, args.toc === true);
     }
     if (args.current === true) {
       const cur = await findCurrentSession();
@@ -168,6 +172,7 @@ export const convertCommand = defineCommand({
       includeThinking,
       subagentMode: includeSubagents ? mode : "none",
       dark: args.dark === true,
+      toc: args.toc === true,
       output,
     });
 
@@ -197,6 +202,7 @@ async function convertCodexExec(
   file: string | undefined,
   output: string | undefined,
   dark: boolean,
+  toc: boolean,
 ) {
   if (file) {
     const input = await stat(file).catch(() => undefined);
@@ -212,6 +218,7 @@ async function convertCodexExec(
     includeThinking: false,
     subagentMode: "none",
     dark,
+    toc,
     output: path,
   });
   try {

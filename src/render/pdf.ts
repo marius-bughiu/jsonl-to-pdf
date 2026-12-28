@@ -27,7 +27,7 @@ export async function renderToPdf(
     font: fonts.body,
     size: [theme.page.width, theme.page.height],
     margin: theme.page.margin,
-    bufferPages: false,
+    bufferPages: opts.toc === true,
     info: {
       Title: conv.title ?? conv.id,
       Author: conv.agent ? `jsonl-to-pdf (${conv.agent})` : "jsonl-to-pdf",

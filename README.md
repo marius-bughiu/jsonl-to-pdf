@@ -115,6 +115,21 @@ Use positive whole numbers without leading zeros. A repeated, invalid or out-of-
 
 **Inspect the PDF and check the filename before sharing.** Messages can quote tool output, paths, personal details or secrets that masking misses.
 
+### Find a turn on paper
+
+On **main**, check the exact command you plan to use for `--toc` with `jsonl-to-pdf review --help` or `jsonl-to-pdf convert --help`. npm 1.0.3 lacks this flag and can ignore unknown options. For excerpts, also [verify review support](#review-a-text-only-excerpt-before-sharing).
+
+```bash
+jsonl-to-pdf review six.jsonl --turns 3..4 --toc -o indexed-pair.pdf
+jsonl-to-pdf convert session.jsonl --toc -o indexed.pdf
+```
+
+`--toc` puts a selectable table of contents first. Read down the left column, then the right. Follow a row's link or find its printed page and matching numbered role heading. Page numbers include every contents page, the conversation and any appendix. If the cover warns of an incomplete import, the index does too.
+
+Each visible main heading gets one entry. Nested replies keep their unnumbered headings. In the first example the index lists **1. USER** and **2. ASSISTANT**. It starts at 1 for the selected excerpt and includes no message previews or original positions. Full exports still include their usual content and metadata.
+
+Use the flag once. It buffers pages in memory to fill in the index after layout. Omit it for the usual streaming export without an index or page numbers.
+
 ### Export visible Codex CLI messages
 
 Run `jsonl-to-pdf convert --help` with the **same binary** you will use for the export. Continue only if it names **`codex-exec`**. Both npm 1.0.3 and builds with this feature can report `1.0.3` and list `--agent`.
@@ -173,6 +188,7 @@ Specify `-o` or `--output` at most once. On **main**, extra files, conflicting i
 | `--compact` | Hide thinking blocks and trim long tool I/O to ~30 lines. |
 | `--no-thinking` | Hide assistant *thinking* blocks only. |
 | `--dark` | Dark theme. Looks great on a screen, less great on paper. |
+| `--toc` | Add a [linked table of contents and printed page numbers](#find-a-turn-on-paper). Also available with `review`. |
 | `--redact` | Mask recognized patterns for AWS keys, GitHub tokens, OpenAI/Anthropic keys, `Bearer` headers, Slack tokens and private keys. |
 | `--agent <id>` | Select `claude-code` or `codex-exec` once. Only Claude Code is auto-detected. |
 
@@ -259,7 +275,6 @@ Claude Code writes one JSONL per session at `~/.claude/projects/<encoded-cwd>/<s
 - Adapters for **Aider**, **Cursor Compose**, **Gemini CLI**
 - HTML output (for inline web sharing) and a static viewer
 - Syntax highlighting for code blocks (Shiki tokens)
-- ToC with page numbers (currently: PDF outlines / bookmarks)
 - Filtering by role or tool (`--only assistant`, `--exclude-tool Bash`)
 
 Open an issue if you have an agent that writes JSONL we should support.

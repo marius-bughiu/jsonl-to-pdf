@@ -1,4 +1,5 @@
 import type { Block, NormalizedConversation, Turn } from "../model/ir.js";
+import { reserveContents, type Contents } from "./contents.js";
 import {
   contentWidth,
   ensureSpace,
@@ -18,13 +19,16 @@ export interface RenderOptions {
   compact: boolean;
   includeThinking: boolean;
   subagentMode: "inline" | "appendix" | "none";
+  toc?: boolean;
 }
 
 const COMPACT_TOOL_LINES = 30;
 
-function rolePill(doc: Doc, theme: Theme, role: Turn["role"], indent: number, firstLine: number): number {
+function rolePill(
+  doc: Doc, theme: Theme, role: Turn["role"], indent: number, firstLine: number, contents?: Contents,
+): number {
   const palette = theme.palette;
-  const text =
+  const label =
     role === "user" ? "USER" : role === "assistant" ? "ASSISTANT" : "SYSTEM";
   const fg =
     role === "user"
@@ -33,16 +37,18 @@ function rolePill(doc: Doc, theme: Theme, role: Turn["role"], indent: number, fi
         ? palette.assistantFg
         : palette.systemFg;
   doc.font(fonts.bodyBold).fontSize(theme.fontSize.small).fillColor(fg);
-  const w = doc.widthOfString(text) + 12;
   const h = doc.currentLineHeight() + 6;
   ensureSpace(doc, theme, h + 4 + firstLine);
+  // Only now do we know which page will contain the heading.
+  const text = contents ? contents.record(label) : label;
+  const w = doc.widthOfString(text) + 12;
   const x = theme.page.margin + indent;
   const y = doc.y;
   doc.save();
   doc.roundedRect(x, y, w, h, 3).fillOpacity(0.12).fill(fg).fillOpacity(1);
   doc.restore();
   doc.font(fonts.bodyBold).fontSize(theme.fontSize.small).fillColor(fg);
-  doc.text(text, x + 6, y + 3, { lineBreak: false });
+  doc.text(text, x + 6, y + 3, { lineBreak: false, destination: contents ? text : undefined });
   doc.y = y + h + 4;
   return y;
 }
@@ -208,6 +214,7 @@ export function renderBlocks(
   depth: number,
   role?: Turn["role"],
   timestamp?: string,
+  contents?: Contents,
 ): void {
   const indent = subagentIndent(theme, depth);
   const styles = styleFor(theme);
@@ -239,7 +246,7 @@ export function renderBlocks(
       needed = first.lang ? taggedHeight : codeHeight;
       if (timestamp) needed += lineHeight(styles.bodyMuted);
     }
-    startY = rolePill(doc, theme, role, indent, needed);
+    startY = rolePill(doc, theme, role, indent, needed, contents);
     if (timestamp) {
       flowProse(doc, theme, plain, { ...styles.bodyMuted, font: "bodyItalic" }, formatTs(timestamp));
     }
@@ -418,17 +425,18 @@ export function renderConversation(
   conv: NormalizedConversation,
   opts: RenderOptions,
 ): void {
-  // Cover
+  const contents = opts.toc ? reserveContents(doc, theme, conv.turns.length, !!conv.importLoss) : undefined;
   renderCover(doc, theme, conv);
 
   for (const turn of conv.turns) {
-    renderBlocks(doc, theme, turn.blocks, opts, 0, turn.role, turn.timestamp);
+    renderBlocks(doc, theme, turn.blocks, opts, 0, turn.role, turn.timestamp, contents);
     hrule(doc, theme, theme.palette.rule, 4);
   }
 
   if (opts.subagentMode === "appendix") {
     renderAppendix(doc, theme, conv, opts);
   }
+  contents?.finish();
 }
 
 function renderCover(doc: Doc, theme: Theme, conv: NormalizedConversation): void {
