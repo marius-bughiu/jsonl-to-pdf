@@ -155,7 +155,9 @@ By default, `jsonl-to-pdf` includes the following content from supported Claude 
 - Every tool call with its full input
 - Every tool result, including the full bash output
 - Image attachments, embedded inline
-- **Sub-agents** — when the main agent spawned a `Task`/`Agent`, that whole sub-conversation is rendered nested at the right place. Recursive. Sub-agents that spawn sub-agents work too.
+- **Sub-agents** — nested conversations from child files, shown inline by default or together in the appendix.
+
+On **main**, a child appears under a `Task` or `Agent` call only when exactly one call and one child file share the same nonblank description within that parent. Matching uses the original description before masking. Children with missing, unmatched or ambiguous descriptions appear once under **Unassigned sub-agents**, in filename order. Distinct files with identical answers are kept. In the appendix, each child keeps its own nested conversations.
 
 On **main**, `--compact` hides thinking blocks and trims long tool input and output. Use `--no-subagents` to omit nested conversations. The parent session still includes its own prompts, tool calls and results, which can repeat information from a child.
 

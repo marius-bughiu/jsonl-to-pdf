@@ -21,7 +21,7 @@ export interface RenderOptions {
 
 const COMPACT_TOOL_LINES = 30;
 
-function rolePill(doc: Doc, theme: Theme, role: Turn["role"]): void {
+function rolePill(doc: Doc, theme: Theme, role: Turn["role"], indent = 0): void {
   const palette = theme.palette;
   const text =
     role === "user" ? "USER" : role === "assistant" ? "ASSISTANT" : "SYSTEM";
@@ -35,7 +35,7 @@ function rolePill(doc: Doc, theme: Theme, role: Turn["role"]): void {
   const w = doc.widthOfString(text) + 12;
   const h = doc.currentLineHeight() + 6;
   ensureSpace(doc, theme, h + 4 + theme.fontSize.body * 1.35);
-  const x = theme.page.margin;
+  const x = theme.page.margin + indent;
   const y = doc.y;
   doc.save();
   doc.roundedRect(x, y, w, h, 3).fillOpacity(0.12).fill(fg).fillOpacity(1);
@@ -169,14 +169,21 @@ function drawImage(doc: Doc, theme: Theme, data: Buffer, indent: number): void {
   doc.y = top + fittedHeight;
 }
 
+// Keep at least half the text column available, even in very deep trees.
+function subagentIndent(theme: Theme, depth: number): number {
+  return Math.min(depth * 14, contentWidth(theme) / 2);
+}
+
 export function renderBlocks(
   doc: Doc,
   theme: Theme,
   blocks: Block[],
   opts: RenderOptions,
-  indent: number,
+  depth: number,
 ): void {
+  const indent = subagentIndent(theme, depth);
   const styles = styleFor(theme);
+  let inUnassignedGroup = false;
   for (const block of blocks) {
     switch (block.kind) {
       case "text": {
@@ -269,6 +276,16 @@ export function renderBlocks(
       }
       case "subagent": {
         if (opts.subagentMode === "none") break;
+        if (block.unassigned) {
+          const reference = opts.subagentMode === "appendix";
+          if (!inUnassignedGroup) {
+            const heading = reference ? "Unassigned sub-agents (see appendix)" : "Unassigned sub-agents";
+            flowProse(doc, theme, bareBox(theme, indent), styles.toolHeader, heading);
+            spacer(doc, theme, theme.spacing.paragraph);
+            inUnassignedGroup = true;
+          }
+          if (reference) break;
+        }
         if (opts.subagentMode === "appendix") {
           // Just leave a small reference; the appendix walker will render it.
           flowProse(
@@ -281,7 +298,7 @@ export function renderBlocks(
           spacer(doc, theme, theme.spacing.paragraph);
           break;
         }
-        renderSubagentInline(doc, theme, block, opts, indent);
+        renderSubagentInline(doc, theme, block, opts, depth + 1);
         break;
       }
       case "custom": {
@@ -304,12 +321,13 @@ function renderSubagentInline(
   theme: Theme,
   block: Block & { kind: "subagent" },
   opts: RenderOptions,
-  indent: number,
+  depth: number,
 ): void {
   const p = theme.palette;
-  const subIndent = indent + 14;
+  const subIndent = subagentIndent(theme, depth);
 
-  const badgeText = `Sub-agent: ${block.agentType ?? "agent"}${block.description ? ` — ${block.description}` : ""}`;
+  const level = subIndent === contentWidth(theme) / 2 ? `Level ${depth} · ` : "";
+  const badgeText = `${level}Sub-agent: ${block.agentType ?? "agent"}${block.description ? ` — ${block.description}` : ""}`;
   flowProse(doc, theme, { ...bareBox(theme, subIndent), paddingX: 6, paddingY: 3 },
     { font: "bodyBold", size: theme.fontSize.small, color: p.subagentBadgeFg, bg: p.subagentBadgeBg },
     badgeText);
@@ -317,7 +335,7 @@ function renderSubagentInline(
 
   // Recurse turns with a left rule indicator
   for (const turn of block.conversation.turns) {
-    renderSubagentTurn(doc, theme, turn, opts, subIndent);
+    renderSubagentTurn(doc, theme, turn, opts, depth);
   }
   spacer(doc, theme, theme.spacing.block);
 }
@@ -327,17 +345,18 @@ function renderSubagentTurn(
   theme: Theme,
   turn: Turn,
   opts: RenderOptions,
-  indent: number,
+  depth: number,
 ): void {
-  // Draw a thin left rule alongside sub-agent content. Implement by drawing
-  // a rule on the leftmost column for the duration of the turn.
+  const indent = subagentIndent(theme, depth);
+  const startPage = doc.page;
   const startY = doc.y;
-  rolePill(doc, theme, turn.role);
-  renderBlocks(doc, theme, turn.blocks, opts, indent);
-  // Left rule from startY to doc.y
+  rolePill(doc, theme, turn.role, indent);
+  renderBlocks(doc, theme, turn.blocks, opts, depth);
+  // A nested turn can span pages. Never reuse a previous page's coordinates.
+  const top = doc.page === startPage ? startY : theme.page.margin;
   const ruleX = theme.page.margin + indent - 8;
   doc.save();
-  doc.rect(ruleX, startY, 2, Math.max(2, doc.y - startY - 2)).fill(theme.palette.subagentRule);
+  doc.rect(ruleX, top, 2, Math.max(2, doc.y - top - 2)).fill(theme.palette.subagentRule);
   doc.restore();
   spacer(doc, theme, theme.spacing.paragraph);
 }
@@ -398,28 +417,14 @@ function renderAppendix(
   conv: NormalizedConversation,
   opts: RenderOptions,
 ): void {
-  const subs = collectSubagents(conv);
+  // Inline rendering already walks descendants. Only start at direct children.
+  const subs = conv.turns.flatMap((turn) => turn.blocks.filter((b) => b.kind === "subagent"));
   if (subs.length === 0) return;
   doc.addPage();
   doc.font(fonts.bodyBold).fontSize(theme.fontSize.h1).fillColor(theme.palette.fg);
   doc.text("Appendix — Sub-agents", theme.page.margin, doc.y);
   doc.y += theme.fontSize.h1 + 6;
-  for (const sub of subs) {
-    renderSubagentInline(doc, theme, sub, { ...opts, subagentMode: "inline" }, 0);
-  }
-}
-
-function collectSubagents(conv: NormalizedConversation): Array<Block & { kind: "subagent" }> {
-  const out: Array<Block & { kind: "subagent" }> = [];
-  for (const turn of conv.turns) {
-    for (const b of turn.blocks) {
-      if (b.kind === "subagent") {
-        out.push(b);
-        out.push(...collectSubagents(b.conversation));
-      }
-    }
-  }
-  return out;
+  renderBlocks(doc, theme, subs, { ...opts, subagentMode: "inline" }, 0);
 }
 
 function formatTs(iso: string): string {

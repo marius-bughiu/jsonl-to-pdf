@@ -106,6 +106,160 @@ function message(role: string, content: unknown) {
   return JSON.stringify({ type: role, sessionId: "synthetic", message: { role, content } });
 }
 
+function task(id: string, description: string) {
+  return { type: "tool_use", name: "Task", id, input: { description, prompt: id } };
+}
+
+async function child(parent: string, id: string, description: string, content: unknown) {
+  const dir = join(parent, "subagents");
+  await mkdir(dir, { recursive: true });
+  const path = join(dir, id);
+  await writeFile(path + ".meta.json", JSON.stringify({ description }));
+  await writeFile(path + ".jsonl", [
+    JSON.stringify({ type: "ai-title", aiTitle: "Same title" }),
+    message("assistant", content),
+  ].join("\n"));
+  return path;
+}
+
+const root = { type: "text", text: "ROOT" };
+const markers = /ROOT|FIRSTCHILD|OTHERCHILD|GRANDCHILD|PARENTEND/g;
+for (const scenario of ["one", "two", "nested"] as const) {
+  async function setup(t: TestContext) {
+    const { dir, convert } = await fixture(t);
+    // A real sibling directory named "stdin" must still be ignored for pipes.
+    const parent = join(dir, "stdin");
+    const calls = scenario === "nested" ? [task("A", "Parent")] : [task("A", "Check"), task("B", "Check")];
+    const source = message("assistant", [root, ...calls]);
+    await writeFile(parent + ".jsonl", source);
+    if (scenario === "nested") {
+      const sub = await child(parent, "c", "Parent", [
+        { type: "text", text: "FIRSTCHILD" }, task("B", "Nested"), { type: "text", text: "PARENTEND" },
+      ]);
+      await child(sub, "d", "Nested", "GRANDCHILD");
+    } else {
+      if (scenario === "two") await child(parent, "d", "Check", "OTHERCHILD");
+      await child(parent, "c", "Check", "FIRSTCHILD");
+    }
+    return { dir, convert, source };
+  }
+
+  for (const mode of ["inline", "appendix"]) {
+    test(`sub-agent transcripts appear once in order (${scenario}, ${mode})`, async (t) => {
+      const { convert } = await setup(t);
+      const flags = mode === "inline" ? [] : ["--subagents-mode", "appendix"];
+      const { stdout } = await convert("stdin.jsonl", ...flags, "-o", "-");
+      const text = pageText(stdout);
+      const expected = scenario === "nested" ? ["FIRSTCHILD", "GRANDCHILD", "PARENTEND"]
+        : scenario === "two" ? ["FIRSTCHILD", "OTHERCHILD"] : ["FIRSTCHILD"];
+      assert.deepEqual(text.match(markers), ["ROOT", ...expected]);
+      const appendix = text.indexOf("Appendix — Sub-agents");
+      if (mode === "appendix") {
+        assert.ok(text.indexOf("ROOT") < appendix && appendix < text.indexOf("FIRSTCHILD"));
+      } else {
+        assert.equal(appendix, -1);
+      }
+      assert.equal(text.match(/Tool: Task/g)?.length, 2);
+      if (scenario === "nested") {
+        assert.doesNotMatch(text, /Unassigned/);
+        assert.match(text, /FIRSTCHILD.*Tool: Task.*GRANDCHILD.*PARENTEND/);
+      } else {
+        assert.match(text, /Tool: Task.*Tool: Task.*Unassigned sub-agents.*FIRSTCHILD/);
+        assert.ok(text.lastIndexOf("Unassigned sub-agents") > appendix);
+        assert.equal(text.match(/\(see appendix\)/g)?.length ?? 0, mode === "appendix" ? 1 : 0);
+        assert.doesNotMatch(text.slice(0, text.indexOf("Unassigned sub-agents")), /Sub-agent:/);
+      }
+    });
+  }
+
+  test(`sub-agent exclusions keep only the root markers (${scenario})`, async (t) => {
+    const { dir, convert, source } = await setup(t);
+    const check = (pdf: Buffer) => {
+      const text = pageText(pdf);
+      assert.deepEqual(text.match(markers), ["ROOT"]);
+      assert.doesNotMatch(text, /Unassigned|Sub-agent|see appendix/);
+    };
+    for (const flags of [["--no-subagents"], ["--subagents-mode", "none"]]) {
+      check((await convert("stdin.jsonl", ...flags, "-o", "-")).stdout);
+    }
+    const pipe = convert("-", "-o", "-");
+    pipe.child.stdin!.end(source);
+    check((await pipe).stdout);
+    await convert("review", "stdin.jsonl", "-o", "excerpt.pdf");
+    check(await readFile(join(dir, "excerpt.pdf")));
+  });
+}
+
+test("one task with two identical child answers keeps both unassigned", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const parent = join(dir, "same");
+  await writeFile(parent + ".jsonl", message("assistant", [root, task("A", "Check")]));
+  for (const id of ["a", "b"]) await child(parent, id, "Check", "FIRSTCHILD");
+  for (const mode of ["inline", "appendix"]) {
+    const { stdout } = await convert("same.jsonl", "--subagents-mode", mode, "-o", "-");
+    const text = pageText(stdout);
+    assert.deepEqual(text.match(markers), ["ROOT", "FIRSTCHILD", "FIRSTCHILD"]);
+    assert.match(text, /Unassigned sub-agents.*FIRSTCHILD.*FIRSTCHILD/);
+    assert.doesNotMatch(text.slice(0, text.indexOf("Unassigned sub-agents")), /Sub-agent:/);
+  }
+});
+
+test("sub-agent matches are local to each parent, across Task and Agent turns", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const parent = join(dir, "mixed");
+  await writeFile(parent + ".jsonl", [
+    message("assistant", [root, task("A", "Check")]),
+    message("user", [{ type: "tool_result", tool_use_id: "A", content: "RESULT" }]),
+    message("assistant", [
+      { ...task("B", "Check"), name: "Agent" }, { ...task("C", "Unique"), name: "Agent" },
+      { ...task("D", "Unique"), name: "Bash" },
+    ]),
+  ].join("\n"));
+  await child(parent, "a", "Check", "FIRSTCHILD");
+  const sub = await child(parent, "b", "Unique", [task("E", "Check")]);
+  await child(sub, "c", "Check", "GRANDCHILD");
+  await child(parent, "z", "Unmatched", "OTHERCHILD");
+  const { stdout } = await convert("mixed.jsonl", "-o", "-");
+  const text = pageText(stdout);
+  assert.deepEqual(text.match(markers), ["ROOT", "GRANDCHILD", "FIRSTCHILD", "OTHERCHILD"]);
+  assert.match(text, /Tool: Task.*RESULT.*Tool: Agent.*Tool: Agent.*GRANDCHILD.*Tool: Bash.*Unassigned sub-agents.*FIRSTCHILD/);
+});
+
+test("filtering a sibling cannot make a shared description unique", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const parent = join(dir, "filtered");
+  await writeFile(parent + ".jsonl", message("assistant", [root, task("A", "Check")]));
+  await child(parent, "a", "Check", "FIRSTCHILD");
+  await child(parent, "b", "Check", [{ type: "thinking", thinking: "OTHERCHILD" }]);
+  const { stdout } = await convert("filtered.jsonl", "--compact", "-o", "-");
+  const text = pageText(stdout);
+  assert.deepEqual(text.match(markers), ["ROOT", "FIRSTCHILD"]);
+  assert.match(text, /Unassigned sub-agents.*FIRSTCHILD/);
+});
+
+test("deep sub-agent transcripts retain readable text and nesting across pages", async (t) => {
+  const { dir, convert } = await fixture(t);
+  let parent = join(dir, "deep");
+  await writeFile(parent + ".jsonl", message("assistant", [root, task("A", "Check")]));
+  const levels = Array.from({ length: 40 }, (_, i) => String(i + 1));
+  for (const level of levels) {
+    parent = await child(parent, "c", "Check", [
+      { type: "text", text: "ENTER" + level },
+      ...(level === levels.at(-1) ? [] : [task(level, "Check")]),
+      { type: "text", text: "LEAVE" + level },
+    ]);
+  }
+  for (const mode of ["inline", "appendix"]) {
+    const { stdout } = await convert("deep.jsonl", "--subagents-mode", mode, "-o", "-");
+    const text = pageText(stdout);
+    assert.doesNotMatch(text, /Unassigned/);
+    assert.match(text, /Level 40 · Sub-agent:.*ENTER40/);
+    assert.deepEqual(text.match(/(?:ENTER|LEAVE)\d+/g), [
+      ...levels.map((n) => "ENTER" + n), ...levels.slice().reverse().map((n) => "LEAVE" + n),
+    ]);
+  }
+});
+
 function png(data: string) {
   return { type: "image", source: { type: "base64", media_type: "image/png", data } };
 }
