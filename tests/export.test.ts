@@ -111,6 +111,52 @@ function pageText(pdf: Buffer) {
   return pageLines(pdf).join("");
 }
 
+// Read the printed rows independently of the headings in the body. PDFKit
+// writes the link actions in row order and the destination names in key order.
+function checkContents(pdf: Buffer, roles: string[]) {
+  const pages = pageLayout(pdf);
+  const { margin, width, height } = makeTheme(false).page;
+  const firstBody = pages.findIndex(({ lines }) => lines[0]?.text !== "Table of contents");
+  assert.ok(firstBody > 0);
+  const rows: { label: string; page: number }[] = [];
+  const starts: typeof rows = [];
+  const raw = pdf.toString("latin1");
+  const refs = Array.from(raw.matchAll(/(\d+) 0 obj\n<<\n\/Type \/Page\b/g), (m) => m[1]);
+  const destinations = new Map(Array.from(raw.matchAll(/\(([^()\n]+)\) \[(\d+) 0 R \/XYZ/g),
+    (m) => [m[1], m[2]]));
+  assert.equal(refs.length, pages.length);
+  assert.equal(destinations.size, roles.length);
+  const heading = /^\d+\. (USER|ASSISTANT|SYSTEM)$/;
+  for (const [i, { lines }] of pages.entries()) {
+    const footer = lines.at(-1)!;
+    assert.equal(footer.text, `Page ${i + 1} of ${pages.length}`);
+    assert.ok(footer.y > 15 && footer.y < margin);
+    assert.ok(lines.length > 1);
+    const previous = new Map<number, number>();
+    for (const [j, line] of lines.slice(0, -1).entries()) {
+      assert.ok(line.y >= margin && line.y <= height - margin);
+      if (!heading.test(line.text)) continue;
+      if (i < firstBody) {
+        const page = lines[j + 1];
+        assert.match(page.text, /^\d+$/);
+        assert.equal(line.y, page.y);
+        assert.ok(line.x >= margin && page.x > line.x + 100 && page.x < width - margin);
+        assert.ok((previous.get(line.x) ?? height) - line.y > 12);
+        previous.set(line.x, line.y);
+        rows.push({ label: line.text, page: Number(page.text) });
+      } else {
+        assert.equal(destinations.get(line.text), refs[i]);
+        starts.push({ label: line.text, page: i + 1 });
+      }
+    }
+  }
+  const labels = roles.map((role, i) => `${i + 1}. ${role}`);
+  assert.deepEqual(starts.map((entry) => entry.label), labels);
+  assert.deepEqual(rows, starts);
+  assert.deepEqual(Array.from(raw.matchAll(/\/S \/GoTo\n\/D \(([^()]+)\)/g), (m) => m[1]), labels);
+  return pages.slice(firstBody);
+}
+
 function checkSubagentPages(pdf: Buffer) {
   const pages = pageLayout(pdf);
   const { height } = makeTheme(false).page;
@@ -550,6 +596,54 @@ test("a fenced message keeps its heading on the right page without adding a blan
   const selected = pageLayout(await readFile(join(dir, "second.pdf")));
   assert.equal(selected.length, 1);
   assert.equal(selected[0].lines.at(-1)!.text, "Oak 47");
+});
+
+test("--toc follows actual page breaks through three contents pages and a long fenced turn", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const roles = Array.from({ length: 141 }, (_, i) => i % 3 ? "ASSISTANT" : "USER");
+  const code = Array.from({ length: 108 }, (_, i) => "  рядок_" + i);
+  const input = roles.map((role, i) => {
+    // The second heading must move to the next page with its first line of code.
+    const text = i === 0 ? "Київ\n".repeat(39) + "Start"
+      : i === 1 ? ["```ts", ...code, "```", "End"].join("\n") : "Reply " + i;
+    return message(role.toLowerCase(), text);
+  });
+  await writeFile(join(dir, "long.jsonl"), input.join("\n"));
+  await convert("review", "long.jsonl", "--toc", "-o", "index.pdf");
+  const pdf = await readFile(join(dir, "index.pdf"));
+  const body = checkContents(pdf, roles);
+  assert.equal(pageLines(pdf).filter((line) => line === "Table of contents").length, 3);
+  assert.deepEqual(body[1].lines.slice(0, 3).map((line) => line.text), ["2. ASSISTANT", "ts", code[0]]);
+  assert.deepEqual(body.flatMap(({ lines }) => lines.filter((l) => l.font === "PTMono-Regular")
+    .map((l) => l.text)), code);
+
+  // Apart from heading numbers and footers the entire body should be unchanged.
+  await convert("review", "long.jsonl", "-o", "plain.pdf");
+  const plain = pageLayout(await readFile(join(dir, "plain.pdf")));
+  assert.deepEqual(body.map(({ lines }) => lines.slice(0, -1).map((line) => ({
+    ...line, text: line.text.replace(/^\d+\. /, ""),
+  }))), plain.map((page) => page.lines));
+});
+
+test("--toc counts filtered main turns once across inline and appendix page breaks", async (t) => {
+  const { dir, convert } = await fixture(t);
+  await writeFile(join(dir, "main.jsonl"), [
+    message("assistant", [{ type: "thinking", thinking: "HIDDEN" }]),
+    message("assistant", [task("a", "child")]),
+    message("user", [{ type: "tool_result", content: "Result line" }]),
+    message("user", "Привіт"),
+  ].join("\n"));
+  const sub = await child(join(dir, "main"), "a", "child", [task("b", "grandchild")]);
+  await child(sub, "b", "grandchild", "Nested\n".repeat(105) + "Child end");
+  for (const mode of ["inline", "appendix", "none"]) {
+    const { stdout } = await convert("main.jsonl", "--compact", "--dark", "--toc", "--subagents-mode", mode, "-o", "-");
+    const body = checkContents(stdout, ["ASSISTANT", "SYSTEM", "USER"]);
+    const text = body.flatMap(({ lines }) => lines.map((l) => l.text)).join("");
+    assert.doesNotMatch(text, /HIDDEN/);
+    assert.equal(text.match(/Child end/g)?.length ?? 0, mode === "none" ? 0 : 1);
+    assert.equal(body[0].lines.some((l) => l.text === "3. USER"), mode !== "inline");
+    assert.equal(body.length > 2, mode !== "none");
+  }
 });
 
 test("review selects and masks whole messages before laying out multiple fences", async (t) => {
@@ -1126,7 +1220,10 @@ test("help and version never start discovery or conversion", async (t) => {
     assert.match(reviewHelp, /USAGE.*jsonl-to-pdf review/);
     assert.match(reviewHelp, /--output.*required/);
     assert.match(reviewHelp, /--turns.*A\.\.B/);
-    assert.match((await convert("convert", option)).stdout.toString(), /--output/);
+    assert.match(reviewHelp, /--toc.*table of contents.*page numbers/);
+    const convertHelp = (await convert("convert", option)).stdout.toString();
+    assert.match(convertHelp, /--toc.*table of contents.*page numbers/);
+    assert.match(convertHelp, /--output/);
     assert.match((await convert("list", option)).stdout.toString(), /--titles/);
   }
   for (const option of ["-v", "--version"]) {
@@ -1348,6 +1445,20 @@ function capture(...items: string[]) {
     '{"type":"turn.completed","usage":{"input_tokens":1234567},"text":"ENDMARK"}',
   ].join("\n");
 }
+
+test("--toc indexes one visible Codex turn across mixed events and replayed messages", async (t) => {
+  const { convert } = await fixture(t);
+  const first = execMessage("IDMARK", "First");
+  const result = convert("-", execFlag, "--toc", "-o", "-");
+  result.child.stdin!.end(capture(first, '{"type":"item.completed","item":{"type":"reasoning","text":"HIDDEN"}}',
+    first, execMessage("b", "Bearer " + "Fictional".repeat(3))));
+  const { stdout } = await result;
+  const body = checkContents(stdout, ["ASSISTANT"]);
+  assert.deepEqual(body[0].lines.slice(0, -1).map((l) => l.text), [
+    "Assistant messages", "turns: 1", "1. ASSISTANT", "First", "[redacted:bearer]",
+  ]);
+  assert.doesNotMatch(pageText(stdout) + stdout.toString("latin1"), /HIDDEN|MARK|Fictional/);
+});
 
 test("codex-exec exports only masked visible text across file/stdin and file/stdout", async (t) => {
   const { dir, convert } = await fixture(t);
@@ -1602,6 +1713,29 @@ test("review --turns exports just the middle two of six messages, including mask
   assert.ok(pdf.equals(await readFile(join(dir, "pair.pdf"))));
 });
 
+test("review --toc restarts at 1 without leaking hidden records or range offsets", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const visible = "Чай. Bearer " + "Fictional".repeat(3);
+  await writeFile(join(dir, "SOURCEMARK.jsonl"), [
+    '{"type":"ai-title","aiTitle":"TITLEMARK"}', message("user", "BEFOREMARK"),
+    message("user", " "), message("assistant", [{ type: "thinking", thinking: "THINKMARK" }]),
+    message("assistant", [{ type: "text", text: visible }, task("a", "CALLMARK")]),
+    message("user", [{ type: "tool_result", content: "RESULTMARK" }, { type: "text", text: "Thanks" }]),
+    message("assistant", "AFTERMARK"),
+  ].join("\n"));
+  await child(join(dir, "SOURCEMARK"), "a", "CALLMARK", "CHILDMARK");
+  const { stdout, stderr } = await convert("review", "SOURCEMARK.jsonl", "--toc", "--turns=2..3", "-o", "pair.pdf");
+  assert.equal(stdout.length, 0);
+  const pdf = await readFile(join(dir, "pair.pdf"));
+  checkContents(pdf, ["ASSISTANT", "USER"]);
+  assert.equal(property(pdf, "Title"), "Conversation excerpt");
+  assert.doesNotMatch(stderr.toString() + pdf.toString("latin1") + pageText(pdf), /MARK|Fictional/);
+  assert.match(pageText(pdf), /Чай\. \[redacted:bearer\]/);
+  await writeFile(join(dir, "clean.jsonl"), [message("assistant", visible), message("user", "Thanks")].join("\n"));
+  await convert("review", "clean.jsonl", "--toc", "-o", "clean.pdf");
+  assert.ok(pdf.equals(await readFile(join(dir, "clean.pdf"))));
+});
+
 test("review --turns counts visible headings, skipping blank and excluded records without pairing roles", async (t) => {
   const { dir, convert } = await fixture(t);
   await writeFile(join(dir, "--sample.jsonl"), [
@@ -1663,12 +1797,18 @@ test("review --turns rejects invalid ranges before input and never publishes an 
   await reject(2, "review", file, "--turns=1..1", "-o", "-");
   await reject(2, "review", file, "--turns=1..1", "-o", "KEEPMARK.pdf");
   await reject(2, "review", file, "--turns=1..2", "-o", "new.pdf");
+  await reject(2, "review", "MISSINGMARK.jsonl", "--toc=BADMARK", "-o", "new.pdf");
+  await reject(2, "convert", "MISSINGMARK.jsonl", "--toc", "--toc", "-o", "-");
+  await reject(2, "list", "--toc");
+  await reject(2, "review", file, "--toc", "-o", "KEEPMARK.pdf");
+  await reject(2, "review", file, "--toc", "--turns=1..2", "-o", "new.pdf");
   for (const source of [
     "", message("user", " "), "{BADMARK\n" + text + "\n" + text,
     text + "\n" + message("assistant", [{ type: "unknown", text: "BLOCKMARK" }]),
   ]) {
     await writeFile(join(dir, file), source);
     await reject(4, "review", file, "--turns=1..1", "-o", "new.pdf");
+    await reject(4, "review", file, "--toc", "--turns=1..1", "-o", "new.pdf");
     await reject(4, "review", file, "--turns=1..2", "-o", "KEEPMARK.pdf");
   }
 });
@@ -1686,6 +1826,14 @@ test("review reports lost input without disclosing lines, and rejects an empty e
   assert.match(text, /Incomplete import.*Conversation excerpt.*USERQuestionASSISTANTAnswer/);
   assert.doesNotMatch(text, /MARK/);
 
+  const indexed = await convert("review", "--toc", "-o", "indexed.pdf", "--", "--help");
+  assert.equal(indexed.stderr.toString().match(/Incomplete import/g)?.length, 1);
+  const pdf = await readFile(join(dir, "indexed.pdf"));
+  const body = checkContents(pdf, ["USER", "ASSISTANT"]);
+  assert.equal(body[0].lines[0].text, "Incomplete import. Some content was skipped.");
+  assert.ok(pageLayout(pdf)[0].lines.some((line) => line.text === "Incomplete import"));
+  assert.doesNotMatch(pageText(pdf) + indexed.stderr.toString(), /MARK/);
+
   await writeFile(join(dir, "EMPTYMARK.jsonl"), [
     message("user", "  "), message("assistant", [{ type: "thinking", thinking: "THINKMARK" }]),
     message("user", [{ type: "tool_result", content: "RESULTMARK" }]), "{TRUNCATEDMARK",
@@ -1698,7 +1846,9 @@ test("review reports lost input without disclosing lines, and rejects an empty e
       assert.doesNotMatch(error.stderr.toString(), /MARK/);
       return true;
     });
-  assert.deepEqual((await readdir(dir)).sort(), ["--help", "EMPTYMARK.jsonl", "first.jsonl", "partial.pdf", "second.jsonl"]);
+  assert.deepEqual((await readdir(dir)).sort(), [
+    "--help", "EMPTYMARK.jsonl", "first.jsonl", "indexed.pdf", "partial.pdf", "second.jsonl",
+  ]);
 });
 
 test("review requires one explicit input and one new file without fallback or path disclosure", async (t) => {

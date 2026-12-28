@@ -72,6 +72,7 @@ async function run() {
   const definitions = typeof args === "function" ? args() : args;
   const options = optionTypes((await definitions) ?? {});
   let outputCount = 0;
+  let tocSeen = false;
   for (const [i, arg] of before.entries()) {
     if (!arg.startsWith("-") || rootArgs.has(arg)) continue;
     // citty treats everything after --no- (including any '=') as the name.
@@ -79,6 +80,11 @@ async function run() {
     const type = options.get(key);
     if (!type) {
       fail(ExitCode.BadArgs, `Unknown option. Run jsonl-to-pdf ${name} --help for supported options.`);
+    }
+    // Repeated booleans can become arrays or silently override each other.
+    if (key === "--toc" || key === "--no-toc") {
+      if (tocSeen) fail(ExitCode.BadArgs, "Pass --toc only once.");
+      tocSeen = true;
     }
     // citty can silently pick one value when both output aliases are used.
     if (key === "-o" || key === "--output") {
