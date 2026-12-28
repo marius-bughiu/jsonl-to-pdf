@@ -6,7 +6,7 @@
 [![downloads](https://img.shields.io/npm/dm/jsonl-to-pdf.svg)](https://www.npmjs.com/package/jsonl-to-pdf)
 [![license](https://img.shields.io/npm/l/jsonl-to-pdf.svg)](./LICENSE)
 
-**`jsonl-to-pdf`** turns Claude Code `.jsonl` files into PDFs with formatted code blocks and nested sub-agent conversations.
+**`jsonl-to-pdf`** turns Claude Code `.jsonl` files into PDFs with formatted code blocks and nested sub-agent conversations. On **main**, you can also [export visible Codex CLI messages](#export-visible-codex-cli-messages).
 
 ## Make your first PDF
 
@@ -97,6 +97,33 @@ jsonl-to-pdf review demo.jsonl -o excerpt.pdf
 
 **Read the remaining text and check the filename before sharing.** Messages can quote tool output, paths, personal details or secrets that masking misses. Skipped malformed lines or unsupported blocks produce an **Incomplete import** warning. If no review text survives, the command exits with code 4 and writes nothing.
 
+### Export visible Codex CLI messages
+
+Run `jsonl-to-pdf convert --help` with the **same binary** you will use for the export. Continue only if it names **`codex-exec`**. Both npm 1.0.3 and builds with this feature can report `1.0.3` and list `--agent`.
+
+Use the captured stdout of one successful [`codex exec --json` turn](https://learn.chatgpt.com/docs/non-interactive-mode#make-output-machine-readable). A Codex `-o` last-message file, saved session history or multiple runs won't work. The converter never runs Codex or searches for captures.
+
+For an offline example, save these fictional events as `exec.jsonl` in an empty directory.
+
+```jsonl
+{"type":"thread.started","thread_id":"fictional"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"a","type":"agent_message","text":"I checked the orchard."}}
+{"type":"item.completed","item":{"id":"b","type":"agent_message","text":"Both trees are in bloom."}}
+{"type":"turn.completed","usage":{"input_tokens":12,"output_tokens":5}}
+```
+
+```bash
+jsonl-to-pdf convert exec.jsonl --agent codex-exec -o findings.pdf
+jsonl-to-pdf convert - --agent codex-exec -o from-stdin.pdf < exec.jsonl
+```
+
+Both PDFs show the two sentences in order under **ASSISTANT**. Only completed `agent_message` text appears, including visible progress updates. Exact replays of a message ID appear once. Reasoning, tool records, images and session metadata are excluded. The adapter requires an explicit file or stdin. Omit `-o` for `codex-exec.pdf` (numbered if taken), or use `-o -` for PDF bytes on stdout.
+
+If usable text remains, malformed JSON and invalid messages cause one **Incomplete import** warning and a notice on the PDF. The converter exits with code 4 before output if the run failed, has missing or repeated boundaries, mixes formats, contains conflicting messages for one ID or has no usable messages.
+
+**Check the text and filename before sharing.** Masking is always on, but visible messages can quote private paths, tool output or secrets the redactor misses.
+
 ### Languages in exported PDFs
 
 On **main**, `convert` and `review` embed subsets of PT Sans and PT Mono for common Latin Extended and Cyrillic text. Rendering works offline after npm installation. npm 1.0.3 can garble these characters without warning.
@@ -105,7 +132,7 @@ If a character cannot be displayed and copied reliably, the page shows **◊** i
 
 ### Conversion flags
 
-Use one input per invocation of `convert`. Pass a single file, read from stdin or use `--current`. With no input, the picker opens. For multiple files, use the [batch loop](#recipes) to create one PDF per file.
+Use one input per invocation of `convert`. Pass a single file or read from stdin. For Claude Code, you can also use `--current` or omit the input to open the picker. For multiple files, use the [batch loop](#recipes) to create one PDF per file.
 
 Specify `-o` or `--output` at most once. On **main**, extra files, conflicting inputs or repeated output options cause `convert` to exit with code 2 before reading a session or writing a PDF.
 
@@ -121,11 +148,11 @@ Specify `-o` or `--output` at most once. On **main**, extra files, conflicting i
 | `--no-thinking` | Hide assistant *thinking* blocks only. |
 | `--dark` | Dark theme. Looks great on a screen, less great on paper. |
 | `--redact` | Mask recognized patterns for AWS keys, GitHub tokens, OpenAI/Anthropic keys, `Bearer` headers, Slack tokens and private keys. |
-| `--agent <id>` | Force the adapter (default: auto-detect). |
+| `--agent <id>` | Select `claude-code` or `codex-exec` once. Only Claude Code is auto-detected. |
 
 Run `jsonl-to-pdf convert --help` for the full list.
 
-On **main**, file, picker, `--current` and stdin exports look for a Claude Code user or assistant message with a session ID and matching role. Bookkeeping records can come first. Detection stops after 80 physical lines or 256 KiB, whichever comes first. Blank and malformed lines count. The message must end with a line break within the byte limit or reach EOF before it.
+On **main**, auto-detection looks for a Claude Code user or assistant message with a session ID and matching role. Bookkeeping records can come first. Detection stops after 80 physical lines or 256 KiB, whichever comes first. Blank and malformed lines count. The message must end with a line break within the byte limit or reach EOF before it.
 
 If detection fails, the command exits with code 4 and writes no PDF. For a known Claude Code log, retry with `--agent claude-code` to skip detection. The limits apply only to detection. The importer reads the full input, including the prefix.
 
@@ -203,7 +230,7 @@ Claude Code writes one JSONL per session at `~/.claude/projects/<encoded-cwd>/<s
 
 ## Roadmap
 
-- Adapters for **Aider**, **OpenAI Codex CLI**, **Cursor Compose**, **Gemini CLI**
+- Adapters for **Aider**, **Cursor Compose**, **Gemini CLI**
 - HTML output (for inline web sharing) and a static viewer
 - Syntax highlighting for code blocks (Shiki tokens)
 - ToC with page numbers (currently: PDF outlines / bookmarks)

@@ -7,10 +7,58 @@ import { dirname, join } from "node:path";
 import { Readable } from "node:stream";
 import { StreamInput } from "../src/parser/jsonl-stream.js";
 import { claudeCodeAdapter } from "../src/adapters/claude-code.js";
+import { detectAdapter, getAdapter } from "../src/adapters/registry.js";
 import { deriveTitle } from "../src/discovery/sessions.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixturePath = join(here, "fixtures", "simple", "session.jsonl");
+
+function execStream(...events: unknown[]) {
+  const data = events.map((event) => JSON.stringify(event)).join("\r\n");
+  return new StreamInput(Readable.from([Buffer.from(data)]));
+}
+
+const thread = { type: "thread.started", thread_id: "sample" };
+const start = { type: "turn.started" };
+const end = { type: "turn.completed" };
+const completed = (id: unknown, text: unknown) =>
+  ({ type: "item.completed", item: { type: "agent_message", id, text } });
+
+test("codex-exec is explicit and preserves first completion order by original ID", async () => {
+  const adapter = getAdapter("codex-exec");
+  assert.ok(adapter);
+  const first = completed("__proto__", "Green");
+  const other = completed("other", "Green");
+  const stream = execStream(thread, start, first, completed("b", "Blue"), first, other, end);
+  assert.equal(await detectAdapter(stream), null);
+  const conv = await adapter.load(stream);
+  assert.equal(conv.importLoss, undefined);
+  assert.deepEqual(conv.turns, [{
+    role: "assistant", blocks: ["Green", "Blue", "Green"].map((text) => ({ kind: "text", text })),
+  }]);
+});
+
+test("codex-exec requires exactly one successful turn and checks through EOF", async () => {
+  const adapter = getAdapter("codex-exec")!;
+  const msg = completed("a", "Orange");
+  const run = [thread, start, msg, end];
+  const error = { type: "error", message: "HIDDEN" };
+  const failed = { type: "turn.failed", error };
+  const token = (suffix: string) => completed("a", "Bearer FictionalExample" + suffix);
+  for (const events of [
+    [], [start, msg, end], [thread, msg, end], [thread, start, msg], [thread, start, end],
+    [start, thread, msg, end], [thread, ...run], [thread, start, start, msg, end],
+    [...run, end], [...run, start, msg, end], [...run, ...run], [msg, ...run], [...run, msg],
+    [thread, start, msg, failed], [error, ...run], [...run, error], [...run, failed],
+    [thread, start, token("One"), token("Two"), end],
+    [thread, start, completed(null, "HIDDEN"), completed("b", " "), end],
+    [thread, start, { type: "response_item", payload: msg }, msg, end],
+    [...run, { type: "assistant", message: { role: "assistant", content: "HIDDEN" } }],
+    [thread, start, { type: "item.completed", item: { type: "reasoning", text: "HIDDEN" } }, end],
+  ]) {
+    await assert.rejects(adapter.load(execStream(...events)), /Expected one successful/);
+  }
+});
 
 test("claude-code adapter detects fixture", async () => {
   assert.equal(await claudeCodeAdapter.detect(fixturePath), true);

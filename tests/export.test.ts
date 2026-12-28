@@ -660,7 +660,7 @@ test("a child with no readable turns cannot make an empty parent exportable", as
   assert.ok(!(await readdir(dir)).some((name) => name.endsWith(".pdf")));
 });
 
-function unknownOption(command: "convert" | "list") {
+function unknownOption(command: "convert" | "list" | "review") {
   return (error: Error & { code: number; stdout: Buffer; stderr: Buffer }) => {
     assert.equal(error.code, 2);
     assert.equal(error.stdout.length, 0);
@@ -1226,6 +1226,156 @@ function property(pdf: Buffer, name: string) {
   assert.ok(object);
   return object[1];
 }
+
+const execFileName = "SOURCEMARK.jsonl";
+const execFlag = "--agent=codex-exec";
+const execMessage = (id: unknown, text: unknown) =>
+  JSON.stringify({ type: "item.completed", item: { type: "agent_message", id, text } });
+
+function capture(...items: string[]) {
+  return [
+    '{"type":"thread.started","thread_id":"THREADMARK","cwd":"CWDMARK","title":"TITLEMARK"}',
+    '{"type":"turn.started","timestamp":"2042-06-02T03:04:05Z","model":"MODELMARK"}',
+    ...items,
+    '{"type":"turn.completed","usage":{"input_tokens":1234567},"text":"ENDMARK"}',
+  ].join("\n");
+}
+
+test("codex-exec exports only masked visible text across file/stdin and file/stdout", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const first = execMessage("IDMARK", "Orchard " + "Bearer DemoHeader." + "TestMiddle".repeat(4) + ".DemoTail");
+  const second = execMessage("b", "Two trees.");
+  const source = capture(
+    '{"type":"item.started","item":{"type":"agent_message","id":"b","text":"STARTMARK"}}',
+    first,
+    '{"type":"item.updated","item":{"type":"agent_message","id":"b","text":"UPDATEMARK"}}',
+    ...["reasoning", "command_execution", "mcp_tool_call", "image", "user_message", "other"].map((type) =>
+      JSON.stringify({ type: "item.completed", item: {
+        type, id: "b", text: "ITEMMARK", result: JSON.parse(execMessage("x", "NESTEDMARK")), prompt: "PROMPTMARK",
+      } })),
+    second, first,
+  );
+  await writeFile(join(dir, execFileName), source);
+  let reference: Buffer | undefined;
+  for (const input of [execFileName, "-"]) {
+    for (const output of ["-", input === "-" ? "pipe.pdf" : "file.pdf"]) {
+      const result = convert("convert", input, "--agent", "codex-exec", "--no-redact", "-o", output);
+      if (input === "-") result.child.stdin!.end(source);
+      const { stdout, stderr } = await result;
+      assert.doesNotMatch(stderr.toString(), /Incomplete import|MARK|Orchard|trees|Demo|TestMiddle/);
+      if (output !== "-") assert.equal(await realpath(stdout.toString().trim()), await realpath(join(dir, output)));
+      const pdf = output === "-" ? stdout : await readFile(join(dir, output));
+      assert.deepEqual(pageLines(pdf), [
+        "Assistant messages", "turns: 1", "ASSISTANT", "Orchard [redacted:bearer]", "Two trees.",
+      ]);
+      assert.doesNotMatch(pdf.toString("latin1"), /MARK|DemoHeader|TestMiddle|DemoTail|\/Subtype\s*\/Image/);
+      assert.equal(property(pdf, "Title"), "Assistant messages");
+      assert.equal(property(pdf, "CreationDate"), "D:19700101000000Z");
+      for (const key of ["Author", "Producer", "Creator"]) assert.equal(property(pdf, key), "jsonl-to-pdf");
+      reference ??= pdf;
+      assert.ok(pdf.equals(reference));
+    }
+  }
+  // Changing every source field except the masked messages must leave the entire PDF unchanged.
+  const clean = convert("--stdin", execFlag, "--output=-");
+  clean.child.stdin!.end([
+    '{"type":"thread.started","thread_id":"clean"}', '{"type":"turn.started"}',
+    execMessage("1", "Orchard [redacted:bearer]"), execMessage("2", "Two trees."), '{"type":"turn.completed"}',
+  ].join("\r\n"));
+  assert.ok((await clean).stdout.equals(reference!));
+});
+
+test("codex-exec counts each damaged line once and bounds the incomplete import warning", async (t) => {
+  const { convert } = await fixture(t);
+  const pipe = convert("-", execFlag, "-o", "-");
+  pipe.child.stdin!.end(capture(
+    execMessage("a", "Ready"), "", "{BADMARK", execMessage(null, null), execMessage(" ", "IDMARK"),
+    execMessage(3, "NUMBERMARK"), execMessage("b", []), execMessage("b", "  "),
+    ...Array(20).fill(execMessage("c", { text: "NESTEDMARK" })), execMessage("b", "Done"),
+  ));
+  const { stdout, stderr } = await pipe;
+  const log = stderr.toString();
+  assert.equal(log.match(/Incomplete import/g)?.length, 1);
+  assert.match(log, /26 malformed lines \(e.g. line 5, line 6, line 7, line 8, line 9\)/);
+  assert.doesNotMatch(log + pageText(stdout), /MARK/);
+  assert.match(pageText(stdout), /^Incomplete import.*ASSISTANTReadyDone$/);
+});
+
+function safeFailure(code: number) {
+  return (error: Error & { code: number; stdout: Buffer; stderr: Buffer }) => {
+    assert.equal(error.code, code);
+    assert.equal(error.stdout.length, 0);
+    // Node 26 can warn about tsx's module.register() before the CLI runs.
+    const diagnostic = error.stderr.toString().replace(/^\(node:\d+\) \[DEP0205\].*\n\(Use .*\n/, "");
+    assert.match(diagnostic, /^[^\n]+\n$/);
+    assert.doesNotMatch(error.stderr.toString(), /MARK|Incomplete import|Rendering|Parsing/);
+    return true;
+  };
+}
+
+test("codex-exec fails once before output, including late failures and mixed formats", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const msg = execMessage("a", "MARK");
+  const source = capture(msg);
+  const cases = [
+    source + '\n{BADMARK\n{"type":"error","message":"MARK"}\n{"type":"turn.failed"}',
+    capture(msg, execMessage("a", "OTHERMARK")), capture(msg, message("user", "USERMARK")),
+    capture(execMessage("a", null), "{BADMARK"), source + "\n" + source, "Last message MARK",
+  ];
+  for (const [i, data] of cases.entries()) {
+    await writeFile(join(dir, execFileName), data);
+    await assert.rejects(convert(execFileName, execFlag, "-o", i % 2 ? "-" : "new.pdf"), safeFailure(4));
+  }
+  const pipe = convert("-", execFlag, "-o", "-");
+  pipe.child.stdin!.end(cases[0]);
+  await assert.rejects(pipe, safeFailure(4));
+  assert.deepEqual((await readdir(dir)).sort(), [execFileName, "first.jsonl", "second.jsonl"]);
+});
+
+test("codex-exec requires an explicit source before discovery and stays out of auto-detection", async (t) => {
+  const { dir, convert } = await fixture(t);
+  assert.match((await convert("convert", "--help")).stdout.toString(), /--agent.*codex-exec/);
+  const source = capture(execMessage("a", "MARK"));
+  await writeFile(join(dir, execFileName), source);
+  for (const args of [
+    [execFlag], [execFlag, "--current"], [execFlag, "--agent", "claude-code"],
+    ["--agent", "claude-code", execFlag, "--current"], [execFlag, execFlag, execFileName],
+    [execFlag, "--stdin", execFileName], [execFlag, execFileName, "first.jsonl"],
+  ]) {
+    const result = await terminal(dir, [], args, 2);
+    assert.equal(result.reads, 0);
+    assert.equal(result.stdout, "");
+    assert.deepEqual(result.prompts, []);
+    assert.doesNotMatch(result.stderr, /MARK|\.claude|picker/);
+  }
+  await assert.rejects(convert(execFileName, "-o", "-"), parseFailure);
+  const pipe = convert("-", "-o", "-");
+  pipe.child.stdin!.end(source);
+  await assert.rejects(pipe, parseFailure);
+  await assert.rejects(convert("first.jsonl", execFlag, "-o", "-"), safeFailure(4));
+  const claude = await convert("first.jsonl", "-o", "-");
+  assert.ok(claude.stdout.equals((await convert("first.jsonl", "--agent=claude-code", "-o", "-")).stdout));
+  for (const cmd of ["list", "review"] as const) await assert.rejects(convert(cmd, execFlag), unknownOption(cmd));
+});
+
+test("codex-exec keeps paths private and never replaces an existing destination", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const source = capture(execMessage("a", "FILEMARK"));
+  await writeFile(join(dir, execFileName), source);
+  await writeFile(join(dir, "codex-exec.pdf"), "original");
+  await link(join(dir, execFileName), join(dir, "ALIASMARK.pdf"));
+  for (const out of [execFileName, "ALIASMARK.pdf", "codex-exec.pdf"]) {
+    await assert.rejects(convert(execFileName, execFlag, "-o", out), safeFailure(2));
+  }
+  await assert.rejects(convert("MISSINGMARK.jsonl", execFlag), safeFailure(3));
+  await assert.rejects(convert(execFileName, execFlag, "-o", join("MISSINGMARK", "out.pdf")), safeFailure(1));
+  const { stdout, stderr } = await convert(execFileName, execFlag);
+  assert.equal(basename(stdout.toString().trim()), "codex-exec-2.pdf");
+  assert.doesNotMatch(stderr.toString(), /MARK/);
+  assertPdf(await readFile(stdout.toString().trim()));
+  assert.equal(await readFile(join(dir, execFileName), "utf8"), source);
+  assert.equal(await readFile(join(dir, "codex-exec.pdf"), "utf8"), "original");
+});
 
 test("review keeps only masked parent dialogue in order, even alongside tools and images", async (t) => {
   const { dir, convert } = await fixture(t);

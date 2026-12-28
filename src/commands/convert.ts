@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import { basename, isAbsolute, resolve } from "node:path";
 import { detectAdapter, getAdapter } from "../adapters/registry.js";
+import type { Adapter } from "../adapters/types.js";
 import { StreamInput } from "../parser/jsonl-stream.js";
 import { renderToPdf } from "../render/pdf.js";
 import { writeExport } from "./output.js";
@@ -21,7 +22,7 @@ export const convertCommand = defineCommand({
     file: {
       type: "positional",
       description:
-        "Choose one input per run (a .jsonl file, stdin or --current). Omit all three to open the picker.",
+        "Choose one input per run (a .jsonl file, stdin or --current). Omit all three for the Claude Code picker.",
       required: false,
     },
     stdin: {
@@ -61,7 +62,7 @@ export const convertCommand = defineCommand({
     },
     agent: {
       type: "string",
-      description: 'Force adapter id (e.g. "claude-code"). Default: auto-detect.',
+      description: "Choose claude-code (auto-detected) or codex-exec (one captured --json turn, file or stdin, always masked).",
     },
     current: {
       type: "boolean",
@@ -87,9 +88,17 @@ export const convertCommand = defineCommand({
     }
 
     // citty keeps all positionals in _ and returns arrays for repeated flags.
+    if (Array.isArray(args.agent)) fail(ExitCode.BadArgs, "Pass --agent only once.");
     const inputCount = args._.length + Number(args.stdin === true) + Number(args.current === true);
     if (inputCount > 1 || Array.isArray(args.stdin) || Array.isArray(args.current)) {
       fail(ExitCode.BadArgs, "Choose stdin, a file or --current as the only input.");
+    }
+    const forced = args.agent ? getAdapter(args.agent) : null;
+    if (forced?.id === "codex-exec") {
+      if (args.current === true || (!filePath && args.stdin !== true)) {
+        fail(ExitCode.BadArgs, "Provide one file or stdin (-) with --agent codex-exec.");
+      }
+      return convertCodexExec(forced, filePath, args.output, args.dark === true);
     }
     if (args.current === true) {
       const cur = await findCurrentSession();
@@ -120,9 +129,7 @@ export const convertCommand = defineCommand({
       fail(ExitCode.FileNotFound, interactive ? "Selected session no longer exists." : `File not found: ${display(input)}`);
     }
 
-    const adapter = args.agent
-      ? getAdapter(String(args.agent))
-      : await detectAdapter(input);
+    const adapter = args.agent ? forced : await detectAdapter(input);
     if (!adapter) {
       fail(
         ExitCode.ParseError,
@@ -183,6 +190,41 @@ export const convertCommand = defineCommand({
     process.stdout.write(`${await savedPath(out)}\n`);
   },
 });
+
+// Keep discovery, source-derived labels and filesystem diagnostics out of this export.
+async function convertCodexExec(
+  adapter: Adapter,
+  file: string | undefined,
+  output: string | undefined,
+  dark: boolean,
+) {
+  if (file) {
+    const input = await stat(file).catch(() => undefined);
+    if (!input?.isFile()) fail(ExitCode.FileNotFound, "Codex exec input must be an existing local file.");
+  }
+  const conv = await adapter.load(file ?? new StreamInput(process.stdin)).catch(() =>
+    fail(ExitCode.ParseError, "Expected one successful codex exec --json turn with visible assistant messages."),
+  );
+  if (conv.importLoss) warnImportLoss(conv.importLoss);
+
+  const render = (path: string) => renderToPdf(conv, {
+    compact: false,
+    includeThinking: false,
+    subagentMode: "none",
+    dark,
+    output: path,
+  });
+  try {
+    if (output === "-") return await render("-");
+    const out = await writeExport(output, conv.id, render);
+    process.stdout.write(`${await savedPath(out)}\n`);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") {
+      fail(ExitCode.BadArgs, "File already exists. Choose a new output path.");
+    }
+    fail(ExitCode.Generic, "Could not write the PDF. Check the destination and permissions.");
+  }
+}
 
 async function savedPath(path: string): Promise<string> {
   // POSIX follows directory links before interpreting "..". resolve() does the reverse.
