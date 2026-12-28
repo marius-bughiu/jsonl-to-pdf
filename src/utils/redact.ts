@@ -11,11 +11,25 @@ const PATTERNS: Array<{ name: string; re: RegExp }> = [
 ];
 
 export function redact(text: string): string {
-  let out = text;
+  // Match the original text. Masking a 40-character segment first can
+  // prevent the Bearer rule from recognizing the rest of the token.
+  const matches: { start: number; end: number; name: string }[] = [];
   for (const { name, re } of PATTERNS) {
-    out = out.replace(re, `[redacted:${name}]`);
+    for (const match of text.matchAll(re)) {
+      matches.push({ start: match.index, end: match.index + match[0].length, name });
+    }
   }
-  return out;
+  if (!matches.length) return text;
+  matches.sort((a, b) => a.start - b.start || b.end - a.end);
+
+  // Keep the first label and extend its mask through any overlapping matches.
+  let out = "";
+  let offset = 0;
+  for (const { start, end, name } of matches) {
+    if (start >= offset) out += text.slice(offset, start) + `[redacted:${name}]`;
+    offset = Math.max(offset, end);
+  }
+  return out + text.slice(offset);
 }
 
 export function redactDeep<T>(value: T): T {

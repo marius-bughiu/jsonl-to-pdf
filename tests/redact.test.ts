@@ -25,6 +25,17 @@ test("redacts Anthropic and OpenAI keys", () => {
   assert.match(out2, /\[redacted:openai-key\]/);
 });
 
+test("nested matches leave no fragments and keep surrounding text intact", () => {
+  const key = "sk-proj-" + "TestMiddle".repeat(4) + "-DemoTail";
+  assert.equal(redact(`before ${key} after`), "before [redacted:openai-key] after");
+  assert.equal(redact(`Bearer ${key}.more`), "[redacted:bearer]");
+});
+
+test("a match extending past another mask still hides its entire value", () => {
+  const key = "sk-" + "FakeSample".repeat(2) + "-Bearer";
+  assert.equal(redact(`${key} ${"TailDemo".repeat(3)} end`), "[redacted:openai-key] end");
+});
+
 test("leaves benign text alone", () => {
   const text = "This is a normal sentence about programming.";
   assert.equal(redact(text), text);

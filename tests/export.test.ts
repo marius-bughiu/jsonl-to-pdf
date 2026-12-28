@@ -672,6 +672,25 @@ test("redaction covers PDF metadata, pages, generated filename and progress mess
   assert.ok(result.equals(control.stdout));
 });
 
+test("compact exports mask the whole Bearer value when a segment looks like an AWS secret", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const token = "Bearer DemoHeader." + "TestMiddle".repeat(4) + ".DemoTail";
+  const file = token + " input.jsonl";
+  // The first message also supplies the cover, PDF title and generated filename.
+  const session = (value: string) => message("user", `București ${value} Привет`);
+  await writeFile(join(dir, file), session(token));
+  const { stdout, stderr } = await convert("convert", file, "--redact", "--compact", "--no-subagents");
+  assert.doesNotMatch(stdout.toString() + stderr.toString(), /DemoHeader|TestMiddle|DemoTail/);
+  const path = stdout.toString().trim();
+  assert.equal(basename(path), "București_[redactedbearer]_Привет.pdf");
+  const pdf = await readFile(path);
+  assert.match(pageText(pdf), /USERBucurești \[redacted:bearer\] Привет/);
+
+  await writeFile(join(dir, "control.jsonl"), session("[redacted:bearer]"));
+  const control = await convert("control.jsonl", "-o", "-");
+  assert.ok(pdf.equals(control.stdout));
+});
+
 test("the documented stdout forms emit only PDF bytes and leave no file behind", async (t) => {
   const { dir, convert } = await fixture(t);
   for (const options of [["-o", "-"], ["--output", "-"], ["--output=-"]]) {
