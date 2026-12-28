@@ -142,6 +142,14 @@ If usable text remains, malformed JSON and invalid messages cause one **Incomple
 
 **Check the text and filename before sharing.** Masking is always on, but visible messages can quote private paths, tool output or secrets the redactor misses.
 
+### Fenced code in dialogue
+
+On **main**, `convert` and `review` show fenced snippets in selectable PT Mono. Put three backticks on separate, unindented lines before and after the code in one text block. The opening line can include a language tag such as `ts` or `c++`. The PDF shows the tag above the code.
+
+Tags can contain up to 32 ASCII letters or digits, with `_`, `.`, `+`, `#` and `-` also allowed after the first character. Indentation, repeated spaces and blank lines are preserved. Tabs expand to four spaces. Long lines wrap within the box and code can continue onto another page.
+
+Inline backticks, unmatched or split fences, tildes, longer fences and extra options stay literal. The exporter never runs snippets, loads linked resources or interprets HTML. It applies no syntax highlighting or general Markdown formatting. A snippet still counts as part of its message for `review --turns`.
+
 ### Languages in exported PDFs
 
 On **main**, `convert` and `review` embed subsets of PT Sans and PT Mono for common Latin Extended and Cyrillic text. Rendering works offline after npm installation. npm 1.0.3 can garble these characters without warning.

@@ -5,6 +5,7 @@ import {
   flowCode,
   flowProse,
   hrule,
+  lineHeight,
   spacer,
   type Box,
   type Doc,
@@ -21,7 +22,7 @@ export interface RenderOptions {
 
 const COMPACT_TOOL_LINES = 30;
 
-function rolePill(doc: Doc, theme: Theme, role: Turn["role"], indent = 0): number {
+function rolePill(doc: Doc, theme: Theme, role: Turn["role"], indent: number, firstLine: number): number {
   const palette = theme.palette;
   const text =
     role === "user" ? "USER" : role === "assistant" ? "ASSISTANT" : "SYSTEM";
@@ -34,7 +35,7 @@ function rolePill(doc: Doc, theme: Theme, role: Turn["role"], indent = 0): numbe
   doc.font(fonts.bodyBold).fontSize(theme.fontSize.small).fillColor(fg);
   const w = doc.widthOfString(text) + 12;
   const h = doc.currentLineHeight() + 6;
-  ensureSpace(doc, theme, h + 4 + theme.fontSize.body * 1.35);
+  ensureSpace(doc, theme, h + 4 + firstLine);
   const x = theme.page.margin + indent;
   const y = doc.y;
   doc.save();
@@ -166,16 +167,52 @@ function subagentIndent(theme: Theme, depth: number): number {
   return Math.min(depth * 14, contentWidth(theme) / 2);
 }
 
+// Split only for layout, after selection and any masking. Never look for a
+// closing fence in a sibling block or a different message.
+function splitFences(block: Block): Block[] {
+  if (block.kind !== "text" || !block.text.includes("```")) return [block];
+  const lines = block.text.split(/\r\n?|\n/);
+  const parts: Block[] = [];
+  let start = 0;
+  let open: { index: number; marker: string; tag: string } | undefined;
+  for (const [i, line] of lines.entries()) {
+    const marker = /^(?:`{3,}|~{3,})/.exec(line)?.[0];
+    if (!marker) continue;
+    const tag = line.slice(marker.length).trim();
+    if (tag.includes(marker[0])) continue; // Inline backticks on the same line.
+    // A second tagged opener leaves the earlier unmatched one in prose.
+    if (!open || (marker === "```" && open.marker === marker && tag)) {
+      open = { index: i, marker, tag };
+      continue;
+    }
+    if (marker !== open.marker || tag) continue;
+    // Track longer and tilde fences so examples inside them stay literal.
+    if (marker === "```" && (!open.tag || /^[a-zA-Z0-9][\w.+#-]{0,31}$/.test(open.tag))) {
+      if (start < open.index) parts.push({ kind: "text", text: lines.slice(start, open.index).join("\n") });
+      parts.push({ kind: "code", lang: open.tag, text: lines.slice(open.index + 1, i).join("\n") });
+      start = i + 1;
+    }
+    open = undefined;
+  }
+  if (!start) return [block];
+  const tail = lines.slice(start).join("\n");
+  if (tail) parts.push({ kind: "text", text: tail });
+  return parts;
+}
+
 export function renderBlocks(
   doc: Doc,
   theme: Theme,
-  blocks: Block[],
+  source: Block[],
   opts: RenderOptions,
   depth: number,
-  startY = doc.y,
+  role?: Turn["role"],
+  timestamp?: string,
 ): void {
   const indent = subagentIndent(theme, depth);
   const styles = styleFor(theme);
+  const blocks = source.flatMap(splitFences);
+  let startY = doc.y;
   // Draw only the current turn's own content, one page at a time. A child
   // has its own guide, even when both turns share the maximum indent.
   function finishGuide(): void {
@@ -190,6 +227,24 @@ export function renderBlocks(
 
   const plain = { ...bareBox(theme, indent), beforePageBreak: finishGuide };
   const padded = { ...plain, paddingX: 10, paddingY: 8 };
+  const label = { ...padded, paddingY: 4 };
+  const labelStyle: TextStyle = { ...styles.code, font: "bodyBold", size: theme.fontSize.small };
+  const codeHeight = padded.paddingY * 2 + lineHeight(styles.code);
+  const taggedHeight = label.paddingY * 2 + lineHeight(labelStyle) + codeHeight;
+  if (role) {
+    // A message can start with code. Keep its heading and tag with the first line.
+    const first = blocks[0];
+    let needed = lineHeight(styles.body);
+    if (first?.kind === "code") {
+      needed = first.lang ? taggedHeight : codeHeight;
+      if (timestamp) needed += lineHeight(styles.bodyMuted);
+    }
+    startY = rolePill(doc, theme, role, indent, needed);
+    if (timestamp) {
+      flowProse(doc, theme, plain, { ...styles.bodyMuted, font: "bodyItalic" }, formatTs(timestamp));
+    }
+  }
+
   let inUnassignedGroup = false;
   for (const [i, block] of blocks.entries()) {
     switch (block.kind) {
@@ -205,6 +260,10 @@ export function renderBlocks(
         break;
       }
       case "code": {
+        if (block.lang) {
+          ensureSpace(doc, theme, taggedHeight, finishGuide);
+          flowProse(doc, theme, label, labelStyle, block.lang);
+        }
         flowCode(doc, theme, padded, styles.code, block.text);
         spacer(doc, theme, theme.spacing.paragraph);
         break;
@@ -349,8 +408,7 @@ function renderSubagentInline(
 
   for (const [i, turn] of block.conversation.turns.entries()) {
     if (i > 0) spacer(doc, theme, theme.spacing.paragraph);
-    const top = rolePill(doc, theme, turn.role, subIndent);
-    renderBlocks(doc, theme, turn.blocks, opts, depth, top);
+    renderBlocks(doc, theme, turn.blocks, opts, depth, turn.role);
   }
 }
 
@@ -364,13 +422,7 @@ export function renderConversation(
   renderCover(doc, theme, conv);
 
   for (const turn of conv.turns) {
-    rolePill(doc, theme, turn.role);
-    if (turn.timestamp) {
-      flowProse(doc, theme, bareBox(theme, 0),
-        { font: "bodyItalic", size: theme.fontSize.small, color: theme.palette.muted },
-        formatTs(turn.timestamp));
-    }
-    renderBlocks(doc, theme, turn.blocks, opts, 0);
+    renderBlocks(doc, theme, turn.blocks, opts, 0, turn.role, turn.timestamp);
     hrule(doc, theme, theme.palette.rule, 4);
   }
 
