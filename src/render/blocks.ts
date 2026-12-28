@@ -191,6 +191,7 @@ export function renderBlocks(
           turnBox(theme, indent),
           block.isError ? styles.toolError : styles.toolBody,
           maybeTrim(text, opts.compact),
+          "toolResult",
         );
         spacer(doc, theme, theme.spacing.paragraph);
         break;
