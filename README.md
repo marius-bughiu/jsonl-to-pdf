@@ -83,7 +83,7 @@ On **main**, identical rows include an ID suffix. With `--redact`, the picker hi
 Both npm 1.0.3 and **main** report `1.0.3`. Check the same CLI you plan to use for the export.
 
 1. Run `jsonl-to-pdf --help` and find `review` under **COMMANDS**.
-2. Run `jsonl-to-pdf review --help`. Check that **USAGE** names `jsonl-to-pdf review` and that `--output` is marked **(required)**.
+2. Run `jsonl-to-pdf review --help`. Check that **USAGE** names `jsonl-to-pdf review` and that `--output` is marked **(required)**. To select a range, also check that this same help lists `--turns`.
 
 **If either check fails, stop before sharing.** npm 1.0.3 lacks `review` and shows `convert` help with a successful exit code. Never use `convert --review`. Older builds can silently ignore unknown flags.
 
@@ -95,7 +95,25 @@ jsonl-to-pdf review demo.jsonl -o excerpt.pdf
 
 `review` reads one local Claude Code file and writes to a new path you choose. It never opens the picker, reads child sessions, derives a filename or writes PDF bytes to stdout. It keeps top-level user and assistant text in order and applies the same masking as `--redact`. The **Conversation excerpt** omits thinking, tool calls and results, images, attachments, system records and source metadata, including in PDF properties.
 
-**Read the remaining text and check the filename before sharing.** Messages can quote tool output, paths, personal details or secrets that masking misses. Skipped malformed lines or unsupported blocks produce an **Incomplete import** warning. If no review text survives, the command exits with code 4 and writes nothing.
+Use `--turns A..B` to keep one range, including both ends. For example, suppose `six.jsonl` contains these six messages.
+
+| Position | User | Position | Assistant |
+| --- | --- | --- | --- |
+| 1 | Label? | 2 | Azure. |
+| 3 | Trim the field? | 4 | Trim spaces. |
+| 5 | Next step? | 6 | Test it. |
+
+This command keeps just the question about trimming and its answer.
+
+```bash
+jsonl-to-pdf review six.jsonl --turns 3..4 -o pair.pdf
+```
+
+Count from 1 in the order plain `review` shows the masked messages. Each role heading counts once, even with multiple text blocks or consecutive messages from the same role. Blank lines and omitted records take no position. `--turns 1..1` keeps just the first message.
+
+Use positive whole numbers without leading zeros. A repeated, invalid or out-of-bounds range exits with code 2. If malformed lines or unsupported blocks cause an incomplete import, plain `review` warns and keeps the remaining text. With `--turns`, it exits with code 4 because positions may have shifted. Both modes exit with code 4 if no visible text remains. These errors write no PDF.
+
+**Inspect the PDF and check the filename before sharing.** Messages can quote tool output, paths, personal details or secrets that masking misses.
 
 ### Export visible Codex CLI messages
 
@@ -234,7 +252,7 @@ Claude Code writes one JSONL per session at `~/.claude/projects/<encoded-cwd>/<s
 - HTML output (for inline web sharing) and a static viewer
 - Syntax highlighting for code blocks (Shiki tokens)
 - ToC with page numbers (currently: PDF outlines / bookmarks)
-- Filtering: `--turns 5..15`, `--only assistant`, `--exclude-tool Bash`
+- Filtering by role or tool (`--only assistant`, `--exclude-tool Bash`)
 
 Open an issue if you have an agent that writes JSONL we should support.
 

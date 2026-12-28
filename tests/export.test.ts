@@ -1017,7 +1017,10 @@ test("help and version never start discovery or conversion", async (t) => {
     const help = (await convert(option)).stdout.toString();
     assert.match(help, /COMMANDS/);
     assert.match(help, /review.*Create a text-only PDF excerpt/);
-    assert.match((await convert("review", option)).stdout.toString(), /--output.*required/);
+    const reviewHelp = (await convert("review", option)).stdout.toString();
+    assert.match(reviewHelp, /USAGE.*jsonl-to-pdf review/);
+    assert.match(reviewHelp, /--output.*required/);
+    assert.match(reviewHelp, /--turns.*A\.\.B/);
     assert.match((await convert("convert", option)).stdout.toString(), /--output/);
     assert.match((await convert("list", option)).stdout.toString(), /--titles/);
   }
@@ -1465,6 +1468,103 @@ test("review keeps only masked parent dialogue in order, even alongside tools an
   for (const marker of ["TITLEMARK", "CWDMARK", "BRANCHMARK", "MODELMARK", "THINKMARK", "TOOLMARK",
     "INPUTMARK", "RESULTMARK", "ATTACHMARK", "CHILDMARK", "DESCMARK", questionKey, answerKey]) {
     assert.ok(original.includes(marker), marker);
+  }
+});
+
+test("review --turns exports just the middle two of six messages, including masking and neutral properties", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const pair = [
+    message("user", "Café or tea?"),
+    message("assistant", "Чай. Bearer " + "Fictional".repeat(3)),
+  ];
+  await writeFile(join(dir, "SOURCEMARK.jsonl"), [
+    '{"type":"ai-title","aiTitle":"TITLEMARK"}',
+    message("user", "FIRSTMARK"), message("assistant", "SECONDMARK"),
+    ...pair,
+    message("user", "FIFTHMARK"), message("assistant", "SIXTHMARK"),
+  ].join("\n"));
+  await writeFile(join(dir, "pair.jsonl"), pair.join("\n"));
+  const { stdout, stderr } = await convert("review", "SOURCEMARK.jsonl", "--turns", "3..4", "-o", "chosen.pdf");
+  assert.equal(stdout.length, 0);
+  assert.doesNotMatch(stderr.toString(), /MARK|Café|Чай|Fictional/);
+  const pdf = await readFile(join(dir, "chosen.pdf"));
+  assert.deepEqual(pageLines(pdf), [
+    "Conversation excerpt", "turns: 2", "USER", "Café or tea?", "ASSISTANT", "Чай. [redacted:bearer]",
+  ]);
+  assert.equal(property(pdf, "Title"), "Conversation excerpt");
+  assert.doesNotMatch(pdf.toString("latin1"), /MARK|Fictional/);
+  await convert("review", "pair.jsonl", "-o", "pair.pdf");
+  assert.ok(pdf.equals(await readFile(join(dir, "pair.pdf"))));
+});
+
+test("review --turns counts visible headings, skipping blank and excluded records without pairing roles", async (t) => {
+  const { dir, convert } = await fixture(t);
+  await writeFile(join(dir, "--sample.jsonl"), [
+    "", "  ", message("user", "  "), message("assistant", [{ type: "thinking", thinking: "THINKMARK" }]),
+    message("assistant", [
+      { type: "text", text: "One" }, task("a", "CALLMARK"), { type: "text", text: "Two" },
+    ]),
+    message("user", [{ type: "tool_result", content: "RESULTMARK" }]),
+    '{"type":"user","isMeta":true,"message":{"role":"user","content":"METAMARK"}}',
+    message("assistant", "Three"), message("assistant", "Four"), message("user", "Five"),
+  ].join("\r\n"));
+  const sub = join(dir, "--sample", "subagents");
+  await mkdir(sub, { recursive: true });
+  await writeFile(join(sub, "child.jsonl"), "{CHILDMARK");
+  for (const [range, ...expected] of [
+    ["1..1", "turns: 1", "ASSISTANT", "One", "Two"],
+    ["2..3", "turns: 2", "ASSISTANT", "Three", "ASSISTANT", "Four"],
+    ["4..4", "turns: 1", "USER", "Five"],
+  ]) {
+    const output = range + ".pdf";
+    const { stdout, stderr } = await convert("review", "--turns=" + range, "-o", output, "--", "--sample.jsonl");
+    assert.equal(stdout.length, 0);
+    assert.doesNotMatch(stderr.toString(), /MARK|Incomplete import/);
+    assert.deepEqual(pageLines(await readFile(join(dir, output))), ["Conversation excerpt", ...expected]);
+  }
+});
+
+test("review --turns rejects invalid ranges before input and never publishes an uncertain selection", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const file = "SOURCEMARK.jsonl";
+  const text = message("user", "TEXTMARK");
+  await writeFile(join(dir, file), text);
+  await writeFile(join(dir, "KEEPMARK.pdf"), "original");
+  const before = (await readdir(dir)).sort();
+  async function reject(code: number, ...args: string[]) {
+    const result = convert(...args);
+    if (args[1] === "-" || args[1] === "--stdin") result.child.stdin!.end(text);
+    await assert.rejects(result, (error: Error & { code: number; stdout: Buffer; stderr: Buffer }) => {
+      assert.equal(error.code, code);
+      assert.equal(error.stdout.length, 0);
+      assert.doesNotMatch(error.stderr.toString(), /MARK/);
+      return true;
+    }, args.join(" "));
+    assert.deepEqual((await readdir(dir)).sort(), before);
+    assert.equal(await readFile(join(dir, "KEEPMARK.pdf"), "utf8"), "original");
+  }
+
+  for (const flags of [
+    ["--turns"], ["--turns="], ["--turns", "1..1", "--turns=1..1"],
+    ...["BADMARK", "1", "..2", "1..", "1..2,4..5", "1...2", " 1..2", "0..1", "01..2", "-1..2",
+      "2..1", "1..2.5", "1..2e2", "1..9007199254740992"].map((range) => ["--turns=" + range]),
+  ]) {
+    await reject(2, "review", "MISSINGMARK.jsonl", ...flags, "-o", "new.pdf");
+  }
+  await reject(2, "convert", file, "--turns=1..1", "-o", "new.pdf");
+  await reject(2, "list", "--turns=1..1");
+  await reject(2, "review", "-", "--turns=1..1", "-o", "new.pdf");
+  await reject(2, "review", "--stdin", "--turns=1..1", "-o", "new.pdf");
+  await reject(2, "review", file, "--turns=1..1", "-o", "-");
+  await reject(2, "review", file, "--turns=1..1", "-o", "KEEPMARK.pdf");
+  await reject(2, "review", file, "--turns=1..2", "-o", "new.pdf");
+  for (const source of [
+    "", message("user", " "), "{BADMARK\n" + text + "\n" + text,
+    text + "\n" + message("assistant", [{ type: "unknown", text: "BLOCKMARK" }]),
+  ]) {
+    await writeFile(join(dir, file), source);
+    await reject(4, "review", file, "--turns=1..1", "-o", "new.pdf");
+    await reject(4, "review", file, "--turns=1..2", "-o", "KEEPMARK.pdf");
   }
 });
 
