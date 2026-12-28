@@ -6,6 +6,21 @@ import { ExitCode, fail } from "../utils/exit.js";
 import { log, warnImportLoss } from "../utils/log.js";
 import { writeExport } from "./output.js";
 
+function parseTurnRange(value: unknown) {
+  if (value === undefined) return undefined;
+  // citty returns an array for repeated options.
+  if (typeof value !== "string") fail(ExitCode.BadArgs, "Pass --turns only once.");
+  const match = /^([1-9]\d*)\.\.([1-9]\d*)$/.exec(value);
+  if (!match) fail(ExitCode.BadArgs, "Use --turns A..B with positive whole numbers, for example 3..4.");
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end)) {
+    fail(ExitCode.BadArgs, "A --turns bound is too large.");
+  }
+  if (start > end) fail(ExitCode.BadArgs, "The --turns start must be at or before the end.");
+  return { start, end };
+}
+
 export const reviewCommand = defineCommand({
   meta: {
     name: "review",
@@ -17,6 +32,11 @@ export const reviewCommand = defineCommand({
       description: "One local Claude Code JSONL file. Child sessions are skipped.",
       required: true,
     },
+    turns: {
+      type: "string",
+      valueHint: "A..B",
+      description: "Keep one inclusive range of visible messages. Count role headings from 1.",
+    },
     output: {
       type: "string",
       alias: "o",
@@ -26,6 +46,7 @@ export const reviewCommand = defineCommand({
     },
   },
   async run({ args }) {
+    const range = parseTurnRange(args.turns);
     if (args._.length !== 1 || !args.file || args.file === "-") {
       fail(ExitCode.BadArgs, "Provide one local JSONL file for review.");
     }
@@ -42,6 +63,14 @@ export const reviewCommand = defineCommand({
     if (conv.importLoss) warnImportLoss(conv.importLoss);
     if (!conv.turns.length) {
       fail(ExitCode.ParseError, "No user or assistant text remains for review.");
+    }
+    if (range) {
+      if (conv.importLoss) fail(ExitCode.ParseError, "Cannot select --turns reliably after an incomplete import.");
+      if (range.end > conv.turns.length) {
+        fail(ExitCode.BadArgs, `--turns exceeds the visible message count (${conv.turns.length}).`);
+      }
+      // Review has already excluded non-dialogue and masked each visible message.
+      conv.turns = conv.turns.slice(range.start - 1, range.end);
     }
 
     await writeExport(args.output, conv.id, (output) => renderToPdf(conv, {
