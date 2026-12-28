@@ -116,15 +116,15 @@ async function loadClaudeCode(
   let startedAt: string | undefined;
   let endedAt: string | undefined;
 
-  const subagentByDescription = new Map<string, Block>();
-
-  // Pre-resolve subagents (filesystem-based linkage). Match by description in
-  // meta.json against tool_use input.description. If we can't match, queue
-  // them for an appendix-style trailing turn.
-  const unmatchedSubagents: Block[] = [];
+  // Match exact, unredacted descriptions within this parent only. A second
+  // child or call makes a description ambiguous (null) for the entire file.
+  type Subagent = Extract<Block, { kind: "subagent" }>;
+  const candidates = new Map<string, { child: Subagent; call?: Block } | null>();
+  const unassigned = new Set<Subagent>();
   if (includeSubagents && subagentsDir && existsSync(subagentsDir)) {
     const subagentEntries = await readdir(subagentsDir).catch(() => [] as string[]);
-    const jsonls = subagentEntries.filter((f) => f.endsWith(".jsonl"));
+    // File order controls only the presentation of unassigned children.
+    const jsonls = subagentEntries.filter((f) => f.endsWith(".jsonl")).sort();
     for (const f of jsonls) {
       const subFile = join(subagentsDir, f);
       const metaFile = join(subagentsDir, basename(f, ".jsonl") + ".meta.json");
@@ -143,18 +143,21 @@ async function loadClaudeCode(
         }
       }
       const subConv = await loadClaudeCode(subFile, opts, state);
-      if (!subConv.turns.length) continue;
       const displayDescription = description && scrub(description);
       if (!subConv.title && displayDescription) subConv.title = displayDescription;
-      const block: Block = {
+      const block: Subagent = {
         kind: "subagent",
         conversation: subConv,
         agentType,
         description: displayDescription,
       };
-      // Only the lookup uses raw descriptions. Different secrets can mask to the same text.
-      if (description) subagentByDescription.set(description, block);
-      unmatchedSubagents.push(block);
+      // Even a filtered-out file can make a sibling's description ambiguous.
+      const hasTurns = subConv.turns.length > 0;
+      if (description?.trim()) {
+        const unique = hasTurns && !candidates.has(description);
+        candidates.set(description, unique ? { child: block } : null);
+      }
+      if (hasTurns) unassigned.add(block);
     }
   }
 
@@ -244,23 +247,17 @@ async function loadClaudeCode(
             const id = scrub(cb.id ?? "");
             const name = scrub(cb.name ?? "tool");
             const input = doRedact ? redactDeep(cb.input) : cb.input;
-            blocks.push({ kind: "toolCall", id, name, input });
-            // Inline subagent if this is a Task/Agent call
+            const call: Block = { kind: "toolCall", id, name, input };
+            blocks.push(call);
             if (
-              includeSubagents &&
-              (name === "Task" || name === "Agent") &&
-              cb.input &&
-              typeof cb.input === "object"
+              candidates.size && (name === "Task" || name === "Agent") &&
+              cb.input && typeof cb.input === "object"
             ) {
-              const desc = (cb.input as { description?: string }).description;
-              if (desc) {
-                const sub = subagentByDescription.get(desc);
-                if (sub) {
-                  blocks.push(sub);
-                  // mark as matched so we don't append later
-                  const idx = unmatchedSubagents.indexOf(sub);
-                  if (idx >= 0) unmatchedSubagents.splice(idx, 1);
-                }
+              const desc = (cb.input as { description?: unknown }).description;
+              if (typeof desc === "string") {
+                const candidate = candidates.get(desc);
+                if (candidate?.call) candidates.set(desc, null);
+                else if (candidate) candidate.call = call;
               }
             }
           } else if (cb?.type === "image" && cb.source?.data) {
@@ -334,12 +331,27 @@ async function loadClaudeCode(
     }
   }
 
-  // Append any unmatched sub-agents as a trailing system turn so they aren't
-  // silently dropped.
-  if (unmatchedSubagents.length > 0) {
+  // A later turn can invalidate an earlier match. Attach by block identity
+  // only after seeing every call, even if IDs or masked descriptions collide.
+  const matches = new Map<Block, Subagent>();
+  for (const candidate of candidates.values()) {
+    if (!candidate?.call) continue;
+    matches.set(candidate.call, candidate.child);
+    unassigned.delete(candidate.child);
+  }
+  if (matches.size) {
+    for (const turn of turns) {
+      if (turn.role !== "assistant") continue;
+      turn.blocks = turn.blocks.flatMap((block) => {
+        const child = matches.get(block);
+        return child ? [block, child] : block;
+      });
+    }
+  }
+  if (unassigned.size) {
     turns.push({
       role: "system",
-      blocks: unmatchedSubagents,
+      blocks: Array.from(unassigned, (child) => ({ ...child, unassigned: true })),
     });
   }
 

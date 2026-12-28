@@ -10,6 +10,7 @@ export type Block =
       conversation: NormalizedConversation;
       agentType?: string;
       description?: string;
+      unassigned?: boolean;
     }
   | { kind: "marker"; label: string; detail?: string }
   | { kind: "custom"; adapterId: string; data: unknown };

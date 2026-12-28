@@ -23,6 +23,8 @@ export interface Box {
   width: number;
   paddingX: number;
   paddingY: number;
+  /** Finish page-local decoration before PDFKit flushes the page. */
+  beforePageBreak?: () => void;
 }
 
 function setFont(doc: Doc, style: TextStyle): void {
@@ -117,8 +119,9 @@ function wrap(doc: Doc, text: string, maxWidth: number, mode: "prose" | "code" |
   return out;
 }
 
-export function ensureSpace(doc: Doc, theme: Theme, needed: number): void {
+export function ensureSpace(doc: Doc, theme: Theme, needed: number, beforePageBreak?: () => void): void {
   if (doc.y + needed > pageBottom(doc, theme)) {
+    beforePageBreak?.();
     doc.addPage();
   }
 }
@@ -150,6 +153,7 @@ function drawLines(
 
     // If even one line doesn't fit, page-break (unless we're at the top).
     if (available < lh && doc.y > theme.page.margin + 1) {
+      box.beforePageBreak?.();
       doc.addPage();
       continue;
     }
@@ -175,6 +179,7 @@ function drawLines(
     doc.y = startY + blockH;
     i += slice.length;
     if (i < lines.length) {
+      box.beforePageBreak?.();
       doc.addPage();
     }
   }
@@ -207,20 +212,17 @@ export function flowCode(
   drawLines(doc, theme, box, style, lines);
 }
 
-/** Move the cursor down by `n` points, page-breaking if necessary. */
+/** Let the next content decide whether to start a page. */
 export function spacer(doc: Doc, theme: Theme, n: number): void {
-  if (doc.y + n > pageBottom(doc, theme)) {
-    doc.addPage();
-    return;
-  }
-  doc.y += n;
+  doc.y = Math.min(doc.y + n, pageBottom(doc, theme));
 }
 
 /** Draw a single horizontal rule at the current y. */
 export function hrule(doc: Doc, theme: Theme, color: string, padding = 6): void {
   const x = theme.page.margin;
   const w = contentWidth(theme);
-  ensureSpace(doc, theme, padding * 2 + 1);
+  // A separator alone should never start a page.
+  if (doc.y + padding * 2 + 1 > pageBottom(doc, theme)) return;
   doc.y += padding;
   doc.save();
   doc.rect(x, doc.y, w, 0.6).fill(color);

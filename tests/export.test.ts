@@ -86,7 +86,11 @@ function pageLayout(pdf: Buffer) {
     const images = Array.from(draws, ([, w, h, x, bottom]) => ({
       x: Number(x), top: Number(bottom) - Number(h), width: Number(w), height: Number(h),
     }));
-    return { lines, images };
+    // In the text/Task fixtures the only 2 pt rectangles are sub-agent guides.
+    const guides = Array.from(content.matchAll(/^[-\d.]+ ([-\d.]+) 2 ([-\d.]+) re$/gm), ([, top, h]) => ({
+      top: Number(top), bottom: Number(top) + Number(h),
+    }));
+    return { lines, images, guides };
   });
 }
 
@@ -102,8 +106,227 @@ function pageText(pdf: Buffer) {
   return pageLines(pdf).join("");
 }
 
+function checkSubagentPages(pdf: Buffer) {
+  const pages = pageLayout(pdf);
+  const { height } = makeTheme(false).page;
+  assert.ok(pages.some((page) => page.guides.length > 0));
+  for (const [i, { lines, guides }] of pages.entries()) {
+    assert.ok(lines.length, `page ${i + 1} has no text`);
+    const baselines = lines.map((line) => height - line.y);
+    let previousEnd = 0;
+    for (const { top, bottom } of guides.sort((a, b) => a.top - b.top)) {
+      assert.ok(top >= previousEnd - 0.001, `overlapping guides on page ${i + 1}`);
+      const last = baselines.filter((y) => top <= y && y <= bottom).at(-1);
+      assert.ok(last !== undefined, `stranded guide on page ${i + 1}`);
+      // Allow for descenders and the tool box's bottom padding.
+      assert.ok(bottom - last <= 16, `guide below content on page ${i + 1}`);
+      previousEnd = bottom;
+    }
+  }
+  return pages;
+}
+
 function message(role: string, content: unknown) {
   return JSON.stringify({ type: role, sessionId: "synthetic", message: { role, content } });
+}
+
+function task(id: string, description: string) {
+  return { type: "tool_use", name: "Task", id, input: { description, prompt: id } };
+}
+
+async function child(parent: string, id: string, description: string, content: unknown, aiTitle = "Same title") {
+  const dir = join(parent, "subagents");
+  await mkdir(dir, { recursive: true });
+  const path = join(dir, id);
+  await writeFile(path + ".meta.json", JSON.stringify({ description }));
+  await writeFile(path + ".jsonl", [
+    JSON.stringify({ type: "ai-title", aiTitle }),
+    message("assistant", content),
+  ].join("\n"));
+  return path;
+}
+
+const root = { type: "text", text: "ROOT" };
+const markers = /ROOT|FIRSTCHILD|OTHERCHILD|GRANDCHILD|PARENTEND/g;
+for (const scenario of ["one", "two", "nested"] as const) {
+  async function setup(t: TestContext) {
+    const { dir, convert } = await fixture(t);
+    // A real sibling directory named "stdin" must still be ignored for pipes.
+    const parent = join(dir, "stdin");
+    const calls = scenario === "nested" ? [task("A", "Parent")] : [task("A", "Check"), task("B", "Check")];
+    const source = message("assistant", [root, ...calls]);
+    await writeFile(parent + ".jsonl", source);
+    if (scenario === "nested") {
+      const sub = await child(parent, "c", "Parent", [
+        { type: "text", text: "FIRSTCHILD" }, task("B", "Nested"), { type: "text", text: "PARENTEND" },
+      ]);
+      await child(sub, "d", "Nested", "GRANDCHILD");
+    } else {
+      if (scenario === "two") await child(parent, "d", "Check", "OTHERCHILD");
+      await child(parent, "c", "Check", "FIRSTCHILD");
+    }
+    return { dir, convert, source };
+  }
+
+  for (const mode of ["inline", "appendix"]) {
+    test(`sub-agent transcripts appear once in order (${scenario}, ${mode})`, async (t) => {
+      const { convert } = await setup(t);
+      const flags = mode === "inline" ? [] : ["--subagents-mode", "appendix"];
+      const { stdout } = await convert("stdin.jsonl", ...flags, "-o", "-");
+      const pages = checkSubagentPages(stdout);
+      const text = pages.flatMap((page) => page.lines.map((line) => line.text)).join("");
+      const expected = scenario === "nested" ? ["FIRSTCHILD", "GRANDCHILD", "PARENTEND"]
+        : scenario === "two" ? ["FIRSTCHILD", "OTHERCHILD"] : ["FIRSTCHILD"];
+      assert.deepEqual(text.match(markers), ["ROOT", ...expected]);
+      const appendix = text.indexOf("Appendix — Sub-agents");
+      if (mode === "appendix") {
+        assert.ok(text.indexOf("ROOT") < appendix && appendix < text.indexOf("FIRSTCHILD"));
+      } else {
+        assert.equal(appendix, -1);
+      }
+      assert.equal(text.match(/Tool: Task/g)?.length, 2);
+      if (scenario === "nested") {
+        assert.doesNotMatch(text, /Unassigned/);
+        assert.match(text, /FIRSTCHILD.*Tool: Task.*GRANDCHILD.*PARENTEND/);
+      } else {
+        assert.match(text, /Tool: Task.*Tool: Task.*Unassigned sub-agents.*FIRSTCHILD/);
+        assert.ok(text.lastIndexOf("Unassigned sub-agents") > appendix);
+        assert.equal(text.match(/\(see appendix\)/g)?.length ?? 0, mode === "appendix" ? 1 : 0);
+        assert.doesNotMatch(text.slice(0, text.indexOf("Unassigned sub-agents")), /Sub-agent:/);
+      }
+    });
+  }
+
+  test(`sub-agent exclusions keep only the root markers (${scenario})`, async (t) => {
+    const { dir, convert, source } = await setup(t);
+    const check = (pdf: Buffer) => {
+      const text = pageText(pdf);
+      assert.deepEqual(text.match(markers), ["ROOT"]);
+      assert.doesNotMatch(text, /Unassigned|Sub-agent|see appendix/);
+    };
+    for (const flags of [["--no-subagents"], ["--subagents-mode", "none"]]) {
+      check((await convert("stdin.jsonl", ...flags, "-o", "-")).stdout);
+    }
+    const pipe = convert("-", "-o", "-");
+    pipe.child.stdin!.end(source);
+    check((await pipe).stdout);
+    await convert("review", "stdin.jsonl", "-o", "excerpt.pdf");
+    check(await readFile(join(dir, "excerpt.pdf")));
+  });
+}
+
+test("one task with two identical child answers keeps both unassigned", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const parent = join(dir, "same");
+  await writeFile(parent + ".jsonl", message("assistant", [root, task("A", "Check")]));
+  for (const id of ["a", "b"]) await child(parent, id, "Check", "FIRSTCHILD");
+  for (const mode of ["inline", "appendix"]) {
+    const { stdout } = await convert("same.jsonl", "--subagents-mode", mode, "-o", "-");
+    const text = pageText(stdout);
+    assert.deepEqual(text.match(markers), ["ROOT", "FIRSTCHILD", "FIRSTCHILD"]);
+    assert.match(text, /Unassigned sub-agents.*FIRSTCHILD.*FIRSTCHILD/);
+    assert.doesNotMatch(text.slice(0, text.indexOf("Unassigned sub-agents")), /Sub-agent:/);
+  }
+});
+
+test("sub-agent matches are local to each parent, across Task and Agent turns", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const parent = join(dir, "mixed");
+  await writeFile(parent + ".jsonl", [
+    message("assistant", [root, task("A", "Check")]),
+    message("user", [{ type: "tool_result", tool_use_id: "A", content: "RESULT" }]),
+    message("assistant", [
+      { ...task("B", "Check"), name: "Agent" }, { ...task("C", "Unique"), name: "Agent" },
+      { ...task("D", "Unique"), name: "Bash" },
+    ]),
+  ].join("\n"));
+  await child(parent, "a", "Check", "FIRSTCHILD");
+  const sub = await child(parent, "b", "Unique", [task("E", "Check")]);
+  await child(sub, "c", "Check", "GRANDCHILD");
+  await child(parent, "z", "Unmatched", "OTHERCHILD");
+  const { stdout } = await convert("mixed.jsonl", "-o", "-");
+  const text = pageText(stdout);
+  assert.deepEqual(text.match(markers), ["ROOT", "GRANDCHILD", "FIRSTCHILD", "OTHERCHILD"]);
+  assert.match(text, /Tool: Task.*RESULT.*Tool: Agent.*Tool: Agent.*GRANDCHILD.*Tool: Bash.*Unassigned sub-agents.*FIRSTCHILD/);
+});
+
+test("filtering a sibling cannot make a shared description unique", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const parent = join(dir, "filtered");
+  await writeFile(parent + ".jsonl", message("assistant", [root, task("A", "Check")]));
+  await child(parent, "a", "Check", "FIRSTCHILD");
+  await child(parent, "b", "Check", [{ type: "thinking", thinking: "OTHERCHILD" }]);
+  const { stdout } = await convert("filtered.jsonl", "--compact", "-o", "-");
+  const text = pageText(stdout);
+  assert.deepEqual(text.match(markers), ["ROOT", "FIRSTCHILD"]);
+  assert.match(text, /Unassigned sub-agents.*FIRSTCHILD/);
+});
+
+test("deep sub-agent transcripts retain readable text and nesting across pages", async (t) => {
+  const { dir, convert } = await fixture(t);
+  let parent = join(dir, "deep");
+  await writeFile(parent + ".jsonl", message("assistant", [root, task("A", "Check")]));
+  const levels = Array.from({ length: 40 }, (_, i) => String(i + 1));
+  for (const level of levels) {
+    parent = await child(parent, "c", "Check", [
+      { type: "text", text: "ENTER" + level },
+      ...(level === levels.at(-1) ? [] : [task(level, "Check")]),
+      { type: "text", text: "LEAVE" + level },
+    ]);
+  }
+  for (const mode of ["inline", "appendix"]) {
+    const { stdout } = await convert("deep.jsonl", "--subagents-mode", mode, "-o", "-");
+    const pages = checkSubagentPages(stdout);
+    const text = pages.flatMap((page) => page.lines.map((line) => line.text)).join("");
+    assert.doesNotMatch(text, /Unassigned/);
+    assert.match(text, /Level 40 · Sub-agent:.*ENTER40/);
+    assert.deepEqual(text.match(/(?:ENTER|LEAVE)\d+/g), [
+      ...levels.map((n) => "ENTER" + n), ...levels.slice().reverse().map((n) => "LEAVE" + n),
+    ]);
+  }
+});
+
+test("a child that fills the page breaks only for more content", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const parent = join(dir, "full");
+  await writeFile(parent + ".jsonl", message("assistant", [root, task("A", "Check")]));
+  // 35 lines fit, but the trailing paragraph gap and turn separator don't.
+  for (const count of [35, 36]) {
+    await child(parent, "c", "Check", Array.from({ length: count }, (_, i) => `Line ${i + 1}`).join("\n"));
+    const { stdout } = await convert("full.jsonl", "-o", "-");
+    const pages = checkSubagentPages(stdout);
+    assert.equal(pages.length, count === 35 ? 1 : 2);
+    assert.equal(pages.at(-1)!.lines.at(-1)!.text, `Line ${count}`);
+    for (const { guides } of pages) assert.equal(guides.length, 1);
+  }
+});
+
+for (const depth of [27, 40]) {
+  test(`ending at depth ${depth} leaves no trailing guides or empty pages`, async (t) => {
+    const { dir, convert } = await fixture(t);
+    const aiTitle = "Weekly sales review";
+    const answer = "Last answer. All groups were inspected.";
+    const review = (i: number) => [
+      { type: "text", text: `Review ${i}.` },
+      {
+        type: "tool_use", name: "Task", id: String(i),
+        input: { description: `Inspect group ${i}`, prompt: `Review example ${i}` },
+      },
+    ];
+    let parent = join(dir, "sales");
+    await writeFile(parent + ".jsonl", [
+      JSON.stringify({ type: "ai-title", aiTitle }), message("assistant", review(1)),
+    ].join("\n"));
+    for (let i = 1; i <= depth; i++) {
+      parent = await child(parent, `unit${i}`, `Inspect group ${i}`,
+        i === depth ? [{ type: "text", text: answer }] : review(i + 1), aiTitle);
+    }
+    for (const mode of ["appendix", "inline"]) {
+      const { stdout } = await convert("sales.jsonl", "--subagents-mode", mode, "-o", "-");
+      const pages = checkSubagentPages(stdout);
+      assert.equal(pages.at(-1)!.lines.at(-1)!.text, answer);
+    }
+  });
 }
 
 function png(data: string) {
