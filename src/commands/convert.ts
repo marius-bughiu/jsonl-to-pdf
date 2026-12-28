@@ -21,7 +21,7 @@ export const convertCommand = defineCommand({
     file: {
       type: "positional",
       description:
-        "Path to the .jsonl file. Omit to launch the interactive picker.",
+        "Choose one input per run (a .jsonl file, stdin or --current). Omit all three to open the picker.",
       required: false,
     },
     stdin: {
@@ -31,7 +31,7 @@ export const convertCommand = defineCommand({
     output: {
       type: "string",
       alias: "o",
-      description: 'New PDF path. Existing files are preserved. Use "-" for stdout.',
+      description: 'Specify one new PDF path or "-" for stdout. Existing files are preserved.',
     },
     subagents: {
       type: "boolean",
@@ -86,10 +86,12 @@ export const convertCommand = defineCommand({
       fail(ExitCode.BadArgs, 'Specify one output path or "-" for stdout.');
     }
 
-    if (args.stdin && (args.stdin !== true || args._.length || args.current)) {
+    // citty keeps all positionals in _ and returns arrays for repeated flags.
+    const inputCount = args._.length + Number(args.stdin === true) + Number(args.current === true);
+    if (inputCount > 1 || Array.isArray(args.stdin) || Array.isArray(args.current)) {
       fail(ExitCode.BadArgs, "Choose stdin, a file or --current as the only input.");
     }
-    if (!filePath && args.current === true) {
+    if (args.current === true) {
       const cur = await findCurrentSession();
       if (!cur) {
         fail(

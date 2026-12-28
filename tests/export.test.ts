@@ -467,6 +467,47 @@ test("unknown options stop explicit and implicit exports before any output", asy
   }
 });
 
+for (const args of [
+  ["convert", "first.jsonl", "second.jsonl", "-o", "pair.pdf"],
+  ["second.jsonl", "first.jsonl", "-o", "reverse.pdf"],
+  ["convert", "first.jsonl", "--current", "-o", "current.pdf"],
+  ["convert", "first.jsonl", "-o", "left.pdf", "--output", "right.pdf"],
+  ["convert", "-o", "-", "--", "first.jsonl", "second.jsonl"],
+  ["convert", "first.jsonl", "-o", "fallback.pdf", "--output", "-"],
+  ["first.jsonl", "missing.jsonl"],
+  ["missing.jsonl", "--current"],
+  ["convert", "--current=true", "-o", "-", "--", "first.jsonl"],
+  ["--current", "--current"],
+  ["--current", "--stdin"],
+  ["first.jsonl", "--stdin", "-o", "-"],
+  ["-", "--stdin"],
+  ["first.jsonl", "--output", "right.pdf", "-o", "left.pdf"],
+  ["first.jsonl", "--output=-", "-o=left.pdf"],
+  ["first.jsonl", "-o=left.pdf", "-o", "left.pdf"],
+  ["--output=keep.pdf", "--output=-", "--", "first.jsonl"],
+  ["--current", "-o", "left.pdf", "--output=right.pdf"],
+  ["--stdin", "-o", "left.pdf", "--output=right.pdf"],
+  ["-o", "left.pdf", "--output=right.pdf"],
+]) {
+  test(`rejects ambiguous conversion before I/O (${args.join(" ")})`, async (t) => {
+    const { dir, convert } = await fixture(t);
+    await writeFile(join(dir, "keep.pdf"), "original");
+    const snapshot = async () => {
+      const names = (await readdir(dir)).sort();
+      return Promise.all(names.map(async (name) => [name, await readFile(join(dir, name))]));
+    };
+    const before = await snapshot();
+    await assert.rejects(convert(...args), (error: Error & { code: number; stdout: Buffer; stderr: Buffer }) => {
+      assert.equal(error.code, 2);
+      assert.equal(error.stdout.length, 0);
+      assert.match(error.stderr.toString(), /^[^\n]*(?:one output|only input)[^\n]*\n$/i);
+      assert.doesNotMatch(error.stderr.toString(), /\.jsonl|\.pdf|Same title|Parsing|Rendering/);
+      return true;
+    });
+    assert.deepEqual(await snapshot(), before);
+  });
+}
+
 test("incomplete values fail before discovery or unintended writes", async (t) => {
   const { dir, convert } = await fixture(t);
   for (const args of [
@@ -728,8 +769,11 @@ test("output aliases, inline values and option-like filenames keep their meaning
   const { dir, convert } = await fixture(t);
   await writeFile(join(dir, "--help"), await readFile(join(dir, "first.jsonl")));
   await writeFile(join(dir, "-"), await readFile(join(dir, "first.jsonl")));
+  await writeFile(join(dir, "--output=literal"), await readFile(join(dir, "first.jsonl")));
   for (const [expected, ...args] of [
     ["dash.pdf", "-o", "dash.pdf", "--", "-"],
+    ["literal.pdf", "-o=literal.pdf", "--", "--output=literal"],
+    ["file.pdf", "first.jsonl", "--current=false", "--no-stdin", "-o", "file.pdf"],
     ["short name.pdf", "first.jsonl", "-o", "short name.pdf"],
     ["long=name.pdf", "convert", "first.jsonl", "--output", "long=name.pdf"],
     ["--dark.pdf", "--agent=claude-code", "--subagents-mode=none", "--output=--dark.pdf", "--", "--help"],
@@ -743,6 +787,9 @@ test("output aliases, inline values and option-like filenames keep their meaning
 
 test("help and version never start discovery or conversion", async (t) => {
   const { dir, convert } = await fixture(t);
+  const ambiguous = ["convert", "first.jsonl", "second.jsonl", "-o", "a.pdf", "--output=b.pdf"];
+  assert.match((await convert(...ambiguous, "--help")).stdout.toString(), /one input/i);
+  assert.deepEqual((await convert(...ambiguous, "--version")).stdout, (await convert("--version")).stdout);
   for (const option of ["-h", "--help"]) {
     const help = (await convert(option)).stdout.toString();
     assert.match(help, /COMMANDS/);

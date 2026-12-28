@@ -105,7 +105,11 @@ If a character cannot be displayed and copied reliably, the page shows **◊** i
 
 ### Conversion flags
 
-**npm 1.0.3** can replace existing files. With `-o -` it writes a PDF to disk and prints its path. It can ignore `--no-thinking` and `--no-subagents`, and `--redact` can leave sensitive text in titles, metadata and filenames.
+Use one input per invocation of `convert`. Pass a single file, read from stdin or use `--current`. With no input, the picker opens. For multiple files, use the [batch loop](#recipes) to create one PDF per file.
+
+Specify `-o` or `--output` at most once. On **main**, extra files, conflicting inputs or repeated output options cause `convert` to exit with code 2 before reading a session or writing a PDF.
+
+**npm 1.0.3** can silently choose the first file or destination and overwrite existing files. With `-o -` it writes a PDF to disk and prints its path. It can ignore `--no-thinking` and `--no-subagents`, and `--redact` can leave sensitive text in titles, metadata and filenames.
 
 | Flag | What it does on main |
 |---|---|
