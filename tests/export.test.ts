@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { inflateSync } from "node:zlib";
 import { writeExport } from "../src/commands/output.js";
 import { encodeProjectDir } from "../src/discovery/paths.js";
+import { makeTheme } from "../src/render/theme.js";
 
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
@@ -40,7 +41,7 @@ function assertPdf(bytes: Buffer) {
 
 // Follow PDFKit's page streams (not images or document properties). Each
 // embedded font maps its own subset IDs to UTF-16BE through a ToUnicode CMap.
-function positionedLines(pdf: Buffer) {
+function pageLayout(pdf: Buffer) {
   assertPdf(pdf);
   const raw = pdf.toString("latin1");
   function object(id: string) {
@@ -66,8 +67,9 @@ function positionedLines(pdf: Buffer) {
 
   const pages = Array.from(raw.matchAll(/\/Contents (\d+) 0 R/g));
   assert.ok(pages.length);
-  return pages.flatMap(([, id]) =>
-    Array.from(stream(id).matchAll(/(?: ([-\d.]+) Tm\s+)?\/(F\d+) [\d.]+ Tf([\s\S]*?)ET/g), ([, y, name, line]) => {
+  return pages.map(([, id]) => {
+    const content = stream(id);
+    const lines = Array.from(content.matchAll(/(?: ([-\d.]+) Tm\s+)?\/(F\d+) [\d.]+ Tf([\s\S]*?)ET/g), ([, y, name, line]) => {
       const map = fonts.get(name);
       assert.ok(map);
       // Kerning can split one line across many hex strings.
@@ -78,7 +80,18 @@ function positionedLines(pdf: Buffer) {
           return value;
         })).join("");
       return { text, y: Number(y) };
+    });
+    // PDFKit draws an image with a vertically flipped matrix in top-down page coordinates.
+    const draws = content.matchAll(/^([\d.]+) 0 0 -([\d.]+) ([-\d.]+) ([-\d.]+) cm\s+\/I\d+ Do/gm);
+    const images = Array.from(draws, ([, w, h, x, bottom]) => ({
+      x: Number(x), top: Number(bottom) - Number(h), width: Number(w), height: Number(h),
     }));
+    return { lines, images };
+  });
+}
+
+function positionedLines(pdf: Buffer) {
+  return pageLayout(pdf).flatMap((page) => page.lines);
 }
 
 function pageLines(pdf: Buffer) {
@@ -92,6 +105,80 @@ function pageText(pdf: Buffer) {
 function message(role: string, content: unknown) {
   return JSON.stringify({ type: role, sessionId: "synthetic", message: { role, content } });
 }
+
+function png(data: string) {
+  return { type: "image", source: { type: "base64", media_type: "image/png", data } };
+}
+
+// Synthetic 32 x 18 and 18 x 32 screenshots with equal red and blue bands.
+const wide = png("iVBORw0KGgoAAAANSUhEUgAAACAAAAASCAIAAAC1qksFAAAAIklEQVR4nGP4z8BAU0Rb00ctGLVgiFgwHPwwasGoBYPdAgANPT3fQXp9aQAAAABJRU5ErkJggg==");
+const tall = png("iVBORw0KGgoAAAANSUhEUgAAABIAAAAgCAIAAACQHr+mAAAAIElEQVR4nGP4z8BABiJHz6i2UW2j2oaIM0e1jWobDtoAvmw93z84X6oAAAAASUVORK5CYII=");
+
+for (const [count, screenshot] of [[1, wide], [20, wide], [40, wide], [20, tall]] as const) {
+  const shape = screenshot === wide ? "wide" : "tall";
+  test(`${shape} screenshot fits inside the margins in both themes (preceding lines: ${count})`, async (t) => {
+    const { dir, convert } = await fixture(t);
+    const before = Array.from({ length: count }, (_, i) => `Line ${i + 1}`);
+    await writeFile(join(dir, "screen.jsonl"), [
+      JSON.stringify({ type: "ai-title", aiTitle: "Demo" }),
+      message("user", [{ type: "text", text: before.join("\n") }, screenshot, { type: "text", text: "AFTER" }]),
+    ].join("\n"));
+
+    for (const dark of [false, true]) {
+      const { stdout } = await convert("convert", "screen.jsonl", ...(dark ? ["--dark"] : []), "-o", "-");
+      const pages = pageLayout(stdout);
+      const images = pages.flatMap((page) => page.images);
+      assert.equal(images.length, 1);
+      const image = images[0];
+      const { width, height, margin } = makeTheme(dark).page;
+      const bottom = image.top + image.height;
+      assert.equal(image.x, margin);
+      assert.equal(image.width, screenshot === wide ? width - 2 * margin - 20 : 180);
+      const expectedHeight = screenshot === wide ? image.width * 9 / 16 : 320;
+      assert.ok(Math.abs(image.height - expectedHeight) < 0.001);
+      assert.ok(image.top >= margin && bottom <= height - margin, `image spans y=${image.top}..${bottom}`);
+      assert.equal(pages.length, count === 40 ? 2 : 1);
+      const last = pages.at(-1)!;
+      assert.equal(last.images[0], image);
+      const firstText = pages[0].lines.slice(3).map((line) => line.text);
+      if (count === 40) {
+        assert.deepEqual(firstText, before);
+        assert.deepEqual(last.lines.map((line) => line.text), ["AFTER"]);
+        assert.equal(image.top, margin);
+      } else {
+        assert.deepEqual(firstText, [...before, "AFTER"]);
+        // Text matrices use a bottom-up baseline.
+        assert.ok(height - last.lines.at(-2)!.y < image.top);
+      }
+      const gap = height - last.lines.at(-1)!.y - bottom;
+      assert.ok(gap > 10 && gap < 30, `AFTER baseline is ${gap} pt below the screenshot`);
+    }
+
+    if (count === 40) {
+      await convert("review", "screen.jsonl", "-o", "excerpt.pdf");
+      const pdf = await readFile(join(dir, "excerpt.pdf"));
+      assert.deepEqual(pageLines(pdf).slice(3), [...before, "AFTER"]);
+      assert.doesNotMatch(pdf.toString("latin1"), /\/Subtype\s*\/Image/);
+    }
+  });
+}
+
+test("unreadable screenshots keep their placeholder without embedding invalid data", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const zeroWidth = png("iVBORw0KGgoAAAANSUhEUgAAAAAAAAASCAIAAAD690jVAAAAC0lEQVR4nGNgQAcAABIAAXfx+gAAAAAASUVORK5CYII=");
+  const invalid = png(Buffer.from("INVALIDMARK").toString("base64"));
+  await writeFile(join(dir, "images.jsonl"), message("assistant", [
+    { type: "text", text: "BEFORE" }, invalid, zeroWidth, { type: "text", text: "END" },
+  ]));
+  const { stdout, stderr } = await convert("images.jsonl", "-o", "-");
+  assert.doesNotMatch(stdout.toString("latin1"), /\/Subtype\s*\/Image|INVALIDMARK/);
+  assert.doesNotMatch(stderr.toString(), /INVALIDMARK/);
+  const pages = pageLayout(stdout);
+  assert.equal(pages.length, 1);
+  assert.deepEqual(pages[0].lines.slice(3).map((line) => line.text), [
+    "BEFORE", "[image attachment: image/png]", "[image attachment: image/png]", "END",
+  ]);
+});
 
 test("font notices include both complete licenses without reading a session", async (t) => {
   const { convert } = await fixture(t);

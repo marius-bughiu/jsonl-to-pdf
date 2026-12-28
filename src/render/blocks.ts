@@ -138,6 +138,37 @@ function stringifyInput(input: unknown): string {
   }
 }
 
+// PDFKit accepts the result of openImage directly, but @types/pdfkit omits
+// both openImage and that image overload.
+interface OpenedImage {
+  width: number;
+  height: number;
+  orientation?: number;
+}
+
+function drawImage(doc: Doc, theme: Theme, data: Buffer, indent: number): void {
+  const images = doc as Doc & {
+    openImage(data: Buffer): OpenedImage;
+    image(src: OpenedImage, x: number, y: number, options: { height: number }): Doc;
+  };
+  const image = images.openImage(data);
+  const { width, height, orientation = 1 } = image;
+  const maxWidth = contentWidth(theme) - indent - 20;
+  if (![width, height].every((n) => Number.isFinite(n) && n > 0) || maxWidth <= 0) {
+    throw new Error("Invalid image dimensions");
+  }
+
+  // PDFKit swaps the displayed axes for EXIF orientations 5–8.
+  const aspect = orientation > 4 ? height / width : width / height;
+  const fittedHeight = Math.min(320, maxWidth / aspect);
+  ensureSpace(doc, theme, fittedHeight + theme.spacing.paragraph);
+  const top = doc.y;
+  images.image(image, theme.page.margin + indent, top, { height: fittedHeight });
+  // PDFKit can move the cursor for some orientations. The attachment's
+  // regular paragraph spacer follows this image in renderBlocks.
+  doc.y = top + fittedHeight;
+}
+
 export function renderBlocks(
   doc: Doc,
   theme: Theme,
@@ -203,9 +234,7 @@ export function renderBlocks(
               typeof block.data === "string"
                 ? Buffer.from(block.data, "base64")
                 : Buffer.from(block.data);
-            const maxW = contentWidth(theme) - indent - 20;
-            doc.image(buf, theme.page.margin + indent, doc.y, { fit: [maxW, 320] });
-            doc.y += 330;
+            drawImage(doc, theme, buf, indent);
           } catch {
             flowProse(
               doc,
