@@ -55,31 +55,36 @@ function pageLayout(pdf: Buffer) {
     return inflateSync(Buffer.from(data[1], "latin1")).toString();
   }
 
-  const fonts = new Map<string, string[]>();
+  const fonts = new Map<string, { face: string; glyphs: string[] }>();
   for (const [, name, id] of raw.matchAll(/\/(F\d+) (\d+) 0 R/g)) {
-    const ref = object(id).match(/\/ToUnicode (\d+) 0 R/);
+    const font = object(id);
+    const face = font.match(/\/BaseFont \/[A-Z]+\+([^\s]+)/);
+    assert.ok(face);
+    const ref = font.match(/\/ToUnicode (\d+) 0 R/);
     assert.ok(ref);
     const ranges = stream(ref[1]).matchAll(/<\w+> <\w+> \[(.*?)\]/g);
-    fonts.set(name, Array.from(ranges).flatMap(([, range]) =>
+    const glyphs = Array.from(ranges).flatMap(([, range]) =>
       Array.from(range.matchAll(/<([\da-f ]+)>/gi), ([, hex]) =>
-        Buffer.from(hex.replaceAll(" ", ""), "hex").swap16().toString("utf16le"))));
+        Buffer.from(hex.replaceAll(" ", ""), "hex").swap16().toString("utf16le")));
+    fonts.set(name, { face: face[1], glyphs });
   }
 
   const pages = Array.from(raw.matchAll(/\/Contents (\d+) 0 R/g));
   assert.ok(pages.length);
   return pages.map(([, id]) => {
     const content = stream(id);
-    const lines = Array.from(content.matchAll(/(?: ([-\d.]+) Tm\s+)?\/(F\d+) [\d.]+ Tf([\s\S]*?)ET/g), ([, y, name, line]) => {
-      const map = fonts.get(name);
-      assert.ok(map);
+    const runs = content.matchAll(/(?: ([-\d.]+) ([-\d.]+) Tm\s+)?\/(F\d+) [\d.]+ Tf([\s\S]*?)ET/g);
+    const lines = Array.from(runs, ([, x, y, name, line]) => {
+      const font = fonts.get(name);
+      assert.ok(font);
       // Kerning can split one line across many hex strings.
       const text = Array.from(line.matchAll(/<([\da-f]+)>/gi), ([, hex]) =>
         hex.replace(/[\da-f]{4}/gi, (code) => {
-          const value = map[parseInt(code, 16)];
+          const value = font.glyphs[parseInt(code, 16)];
           assert.ok(value && value !== "\0", "unmapped glyph");
           return value;
         })).join("");
-      return { text, y: Number(y) };
+      return { text, font: font.face, x: Number(x), y: Number(y) };
     });
     // PDFKit draws an image with a vertically flipped matrix in top-down page coordinates.
     const draws = content.matchAll(/^([\d.]+) 0 0 -([\d.]+) ([-\d.]+) ([-\d.]+) cm\s+\/I\d+ Do/gm);
@@ -490,6 +495,106 @@ test("embedded faces wrap long words and tool output, and review ignores private
   const pdf = await readFile(join(dir, "clean.pdf"));
   assert.equal(property(pdf, "Title"), "Conversation excerpt");
   assert.equal(pageText(pdf), "Conversation excerptturns: 1USERBucurești [redacted:github-token]" + "Ж".repeat(65));
+});
+
+test("fenced dialogue keeps selectable code, spacing and page breaks in both themes and review", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const rows = Array.from({ length: 75 }, (_, i) => "  tree_" + (i + 1));
+  const long = "branch_".repeat(26);
+  const snippet = [
+    "Check the grove.", "```ts", "\tlet  oak = 1", "", long, ...rows, "```", "All done.",
+  ].join("\r\n");
+  await writeFile(join(dir, "trees.jsonl"), message("assistant", snippet));
+  for (const mode of ["light", "dark", "review"]) {
+    const flags = mode === "dark" ? ["--dark", "--compact"] : [];
+    await convert(mode === "review" ? "review" : "convert", "trees.jsonl", ...flags, "-o", mode + ".pdf");
+    const pages = pageLayout(await readFile(join(dir, mode + ".pdf")));
+    assert.ok(pages.length > 1);
+    const lines = pages.flatMap((page) => page.lines);
+    assert.ok(pages.every((page) => page.lines.some((line) => line.text.startsWith("  tree_"))));
+    assert.match(lines[1].text, /turns: 1$/);
+    assert.deepEqual(lines.slice(2).map((line) => line.text), [
+      "ASSISTANT", "Check the grove.", "ts", "    let  oak = 1",
+      long.slice(0, 83), long.slice(83, 166), long.slice(166), ...rows, "All done.",
+    ]);
+    assert.equal(lines[3].font, "PTSans-Regular");
+    assert.equal(lines.at(-1)!.font, "PTSans-Regular");
+    const code = lines.slice(5, -1);
+    const { page, fontSize } = makeTheme(mode === "dark");
+    for (const line of code) {
+      assert.equal(line.font, "PTMono-Regular");
+      assert.equal(line.x, page.margin + 10);
+      assert.ok(line.y >= page.margin && line.y <= page.height - page.margin);
+      // PT Mono advances by 0.6 em per character.
+      assert.ok(line.x + line.text.length * fontSize.mono * 0.6 <= page.width - page.margin - 10);
+    }
+    assert.ok(Math.abs((code[0].y - code[1].y) - 2 * (code[1].y - code[2].y)) < 0.001);
+    if (mode === "review") assert.equal(lines[0].text, "Conversation excerpt");
+  }
+});
+
+test("a fenced message keeps its heading on the right page without adding a blank page", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const rows = (n: number) => Array.from({ length: n }, (_, i) => "Oak " + (i + 1)).join("\n");
+  // 40 lines leave room for a heading but not the tag and first line.
+  // 47 code lines fit below the cover with no space left for trailing prose.
+  await writeFile(join(dir, "pages.jsonl"), [
+    message("assistant", rows(40)), message("assistant", "```ts\n" + rows(47) + "\n```\n"),
+  ].join("\n"));
+  await convert("review", "pages.jsonl", "-o", "both.pdf");
+  const pages = pageLayout(await readFile(join(dir, "both.pdf")));
+  assert.equal(pages.length, 2);
+  assert.equal(pages[0].lines.at(-1)!.text, "Oak 40");
+  assert.deepEqual(pages[1].lines.slice(0, 3).map((line) => line.text), ["ASSISTANT", "ts", "Oak 1"]);
+  await convert("review", "pages.jsonl", "--turns", "2..2", "-o", "second.pdf");
+  const selected = pageLayout(await readFile(join(dir, "second.pdf")));
+  assert.equal(selected.length, 1);
+  assert.equal(selected[0].lines.at(-1)!.text, "Oak 47");
+});
+
+test("review selects and masks whole messages before laying out multiple fences", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const secret = "Bearer " + "Fictional".repeat(3);
+  await writeFile(join(dir, "pair.jsonl"), [
+    message("assistant", "```\nExcluded\n```"),
+    message("user", [
+      { type: "text", text: "```c++\n  " + secret + "\n```\nNext\n```\n<b>café</b>\n```" },
+      { type: "tool_result", content: "```\nPrivate\n```" },
+      { type: "text", text: "After" },
+    ]),
+    message("assistant", "Outside"),
+  ].join("\n"));
+  await convert("review", "pair.jsonl", "--turns", "2..2", "-o", "pair.pdf");
+  const lines = positionedLines(await readFile(join(dir, "pair.pdf")));
+  assert.deepEqual(lines.map((line) => line.text), [
+    "Conversation excerpt", "turns: 1", "USER", "c++", "  [redacted:bearer]", "Next", "<b>café</b>", "After",
+  ]);
+  assert.deepEqual(lines.filter((line) => line.font === "PTMono-Regular").map((line) => line.text),
+    ["  [redacted:bearer]", "<b>café</b>"]);
+});
+
+test("inline, unsupported and split fences stay literal, including inside tool results", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const literal = [
+    "Use `oak` or ```elm```.", "```inline```", "~~~js", "a", "~~~", "````md", "```js", "b", "```", "````",
+    "```ts extra", "c", "```", "```" + "x".repeat(33), "d", "```", "```ts", "unclosed",
+  ];
+  const result = ["```js", "  tool", "```"];
+  await writeFile(join(dir, "literal.jsonl"), [
+    message("assistant", [
+      { type: "text", text: literal.join("\n") }, { type: "text", text: "sibling\n```" },
+    ]),
+    message("assistant", "```js\nfirst record"),
+    message("assistant", "new record\n```"),
+    message("user", [{ type: "tool_result", content: result.join("\n") }]),
+  ].join("\n"));
+  const { stdout } = await convert("literal.jsonl", "-o", "-");
+  const lines = positionedLines(stdout).slice(3);
+  assert.deepEqual(lines.map((line) => line.text), [
+    ...literal, "sibling", "```", "ASSISTANT", "```js", "first record",
+    "ASSISTANT", "new record", "```", "SYSTEM", "Result", ...result,
+  ]);
+  assert.deepEqual(lines.filter((line) => line.font === "PTMono-Regular").map((line) => line.text), result);
 });
 
 test("wrapped tool results keep whole paths and identifiers searchable in all three exports", async (t) => {

@@ -31,7 +31,7 @@ function setFont(doc: Doc, style: TextStyle): void {
   doc.font(fonts[style.font]).fontSize(style.size).fillColor(style.color);
 }
 
-function lineHeight(style: TextStyle): number {
+export function lineHeight(style: TextStyle): number {
   // PDFKit's currentLineHeight depends on the active font. Use a conservative
   // multiplier so descenders don't get clipped.
   return style.size * 1.35;
