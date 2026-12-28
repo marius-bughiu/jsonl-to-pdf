@@ -38,6 +38,27 @@ test("codex-exec is explicit and preserves first completion order by original ID
   }]);
 });
 
+test("codex-exec counts each completion without a usable item type once", async () => {
+  const adapter = getAdapter("codex-exec")!;
+  const first = completed("a", "Ready");
+  const untyped = { id: "b", text: "HIDDEN" };
+  for (const item of [
+    undefined, null, "HIDDEN", [untyped], untyped,
+    ...["", " \t", null, 42, false, {}, ["agent_message"]].map((type) => ({ ...untyped, type })),
+  ]) {
+    const conv = await adapter.load(execStream(
+      thread, start, first, { type: "item.completed", item }, first,
+      { type: "item.started" }, { type: "item.updated", item: untyped },
+      { type: "item.completed", item: { ...untyped, type: "command_execution" } },
+      completed("b", "Ready"), end,
+    ));
+    assert.deepEqual(conv.importLoss, { malformedLines: 1, unsupportedBlocks: 0, locations: ["line 4"] });
+    assert.deepEqual(conv.turns[0].blocks, [
+      { kind: "text", text: "Ready" }, { kind: "text", text: "Ready" },
+    ]);
+  }
+});
+
 test("codex-exec requires exactly one successful turn and checks through EOF", async () => {
   const adapter = getAdapter("codex-exec")!;
   const msg = completed("a", "Orange");
@@ -52,6 +73,8 @@ test("codex-exec requires exactly one successful turn and checks through EOF", a
     [thread, start, msg, failed], [error, ...run], [...run, error], [...run, failed],
     [thread, start, token("One"), token("Two"), end],
     [thread, start, completed(null, "HIDDEN"), completed("b", " "), end],
+    [thread, start, { type: "item.completed" }, end],
+    [...run, { type: "item.completed" }],
     [thread, start, { type: "response_item", payload: msg }, msg, end],
     [...run, { type: "assistant", message: { role: "assistant", content: "HIDDEN" } }],
     [thread, start, { type: "item.completed", item: { type: "reasoning", text: "HIDDEN" } }, end],

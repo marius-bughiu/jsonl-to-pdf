@@ -1285,6 +1285,25 @@ test("codex-exec exports only masked visible text across file/stdin and file/std
   assert.ok((await clean).stdout.equals(reference!));
 });
 
+test("codex-exec warns in stderr and the PDF without guessing an untyped completion", async (t) => {
+  const { convert } = await fixture(t);
+  const pipe = convert("-", execFlag, "-o", "-");
+  pipe.child.stdin!.end(capture(
+    execMessage("m1", "First answer"),
+    '{"type":"item.completed","item":{"id":"m2","text":"Second answer"}}',
+    execMessage("m3", "Third answer"),
+  ));
+  const { stdout, stderr } = await pipe;
+  const log = stderr.toString();
+  assert.equal(log.match(/Incomplete import/g)?.length, 1);
+  assert.match(log, /1 malformed line \(line 4\)/);
+  assert.doesNotMatch(log, /MARK|m2|answer/);
+  assert.deepEqual(pageLines(stdout), [
+    "Incomplete import. Some content was skipped.", "Assistant messages", "turns: 1",
+    "ASSISTANT", "First answer", "Third answer",
+  ]);
+});
+
 test("codex-exec counts each damaged line once and bounds the incomplete import warning", async (t) => {
   const { convert } = await fixture(t);
   const pipe = convert("-", execFlag, "-o", "-");
@@ -1320,6 +1339,7 @@ test("codex-exec fails once before output, including late failures and mixed for
   const cases = [
     source + '\n{BADMARK\n{"type":"error","message":"MARK"}\n{"type":"turn.failed"}',
     capture(msg, execMessage("a", "OTHERMARK")), capture(msg, message("user", "USERMARK")),
+    capture(msg, '{"type":"item.completed"}', message("user", "USERMARK")),
     capture(execMessage("a", null), "{BADMARK"), source + "\n" + source, "Last message MARK",
   ];
   for (const [i, data] of cases.entries()) {

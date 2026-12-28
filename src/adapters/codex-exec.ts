@@ -46,8 +46,14 @@ export const codexExecAdapter: Adapter = {
         case "item.updated":
         case "item.completed": {
           if (phase !== "turn") invalidRun();
+          if (value.type !== "item.completed") break;
           const item = value.item;
-          if (value.type !== "item.completed" || item?.type !== "agent_message") break;
+          // Without a type we can't tell whether a message was lost.
+          if (typeof item?.type !== "string" || !item.type.trim()) {
+            skipped(lineNumber);
+            break;
+          }
+          if (item.type !== "agent_message") break;
           const { id, text } = item;
           if (typeof id !== "string" || !id.trim() || typeof text !== "string" || !text.trim()) {
             skipped(lineNumber);
