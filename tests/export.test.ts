@@ -1220,8 +1220,10 @@ test("help and version never start discovery or conversion", async (t) => {
     assert.match(reviewHelp, /USAGE.*jsonl-to-pdf review/);
     assert.match(reviewHelp, /--output.*required/);
     assert.match(reviewHelp, /--turns.*A\.\.B/);
+    assert.match(reviewHelp, /--only.*assistant.*user.*after --turns/i);
     assert.match(reviewHelp, /--toc.*table of contents.*page numbers/);
     const convertHelp = (await convert("convert", option)).stdout.toString();
+    assert.doesNotMatch(convertHelp, /--only/);
     assert.match(convertHelp, /--toc.*table of contents.*page numbers/);
     assert.match(convertHelp, /--output/);
     assert.match((await convert("list", option)).stdout.toString(), /--titles/);
@@ -1576,6 +1578,7 @@ test("codex-exec requires an explicit source before discovery and stays out of a
   assert.match((await convert("convert", "--help")).stdout.toString(), /--agent.*codex-exec/);
   const source = capture(execMessage("a", "MARK"));
   await writeFile(join(dir, execFileName), source);
+  await assert.rejects(convert("convert", execFileName, execFlag, "--only=assistant"), unknownOption("convert"));
   for (const args of [
     [execFlag], [execFlag, "--current"], [execFlag, "--agent", "claude-code"],
     ["--agent", "claude-code", execFlag, "--current"], [execFlag, execFlag, execFileName],
@@ -1675,6 +1678,18 @@ test("review keeps only masked parent dialogue in order, even alongside tools an
   await convert("review", "clean.jsonl", "--output=clean.pdf");
   assert.ok(pdf.equals(await readFile(join(dir, "clean.pdf"))));
 
+  for (const [role, ...expected] of [
+    ["user", "USER", "Question [redacted:github-token]", "USER", "Followup"],
+    ["assistant", "ASSISTANT", "Checking", "ASSISTANT", "Answer [redacted:bearer]"],
+  ]) {
+    const output = role + ".pdf";
+    await convert("review", file, "--only", role, "-o", output);
+    const excerpt = await readFile(join(dir, output));
+    assert.deepEqual(pageLines(excerpt), ["Conversation excerpt", "turns: 2", ...expected]);
+    assert.equal(property(excerpt, "Title"), "Conversation excerpt");
+    assert.doesNotMatch(excerpt.toString("latin1"), /MARK|ghp_|Bearer|\/Subtype\s*\/Image/);
+  }
+
   const full = await convert("convert", file, "-o", "-");
   assert.match(full.stderr.toString(), /sub-agent 1 line 2/);
   assert.equal(property(full.stdout, "Title"), "TITLEMARK");
@@ -1734,6 +1749,81 @@ test("review --toc restarts at 1 without leaking hidden records or range offsets
   await writeFile(join(dir, "clean.jsonl"), [message("assistant", visible), message("user", "Thanks")].join("\n"));
   await convert("review", "clean.jsonl", "--toc", "-o", "clean.pdf");
   assert.ok(pdf.equals(await readFile(join(dir, "clean.pdf"))));
+});
+
+test("review --only counts both roles before filtering and lays out just the selected text", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const first = message("assistant", [
+    { type: "text", text: "First" }, task("a", "CALLMARK"),
+    { type: "text", text: "Line\n".repeat(55) + "Bearer " + "Fictional".repeat(3) },
+  ]);
+  const second = message("assistant", "Second");
+  await writeFile(join(dir, "mixed.jsonl"), [
+    message("assistant", "BEFOREMARK"), message("user", " "), first, second,
+    message("assistant", [{ type: "thinking", thinking: "THINKMARK" }]),
+    // Enough excluded headings to require an extra contents page if filtered too late.
+    ...Array(70).fill(message("user", "HIDDENMARK 🥝")),
+    message("assistant", "AFTERMARK"),
+  ].join("\n"));
+  const { stdout, stderr } = await convert("review", "--only=assistant", "mixed.jsonl",
+    "--turns", "2..73", "--toc", "-o", "answers.pdf");
+  assert.equal(stdout.length, 0);
+  const pdf = await readFile(join(dir, "answers.pdf"));
+  const body = checkContents(pdf, ["ASSISTANT", "ASSISTANT"]);
+  assert.equal(body.length, 2);
+  assert.deepEqual(body[0].lines.slice(0, 4).map((line) => line.text),
+    ["Conversation excerpt", "turns: 2", "1. ASSISTANT", "First"]);
+  assert.match(pageText(pdf), /\[redacted:bearer\].*2\. ASSISTANTSecond/);
+  assert.doesNotMatch(stderr.toString() + pageText(pdf), /MARK|Fictional|Unsupported characters/);
+  await writeFile(join(dir, "clean.jsonl"), [first, second].join("\n"));
+  await convert("review", "clean.jsonl", "--toc", "-o", "clean.pdf");
+  assert.ok(pdf.equals(await readFile(join(dir, "clean.pdf"))));
+});
+
+test("review --only rejects bad options and empty or unreliable selections before output", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const file = "SOURCEMARK.jsonl";
+  const keep = "KEEPMARK.pdf";
+  const pair = [message("user", "PROMPTMARK"), message("assistant", "REPLYMARK")].join("\n");
+  await writeFile(join(dir, file), pair);
+  await writeFile(join(dir, keep), "original");
+  const before = (await readdir(dir)).sort();
+  async function reject(code: number, diagnostic: RegExp, ...args: string[]) {
+    await assert.rejects(convert("review", ...args), (error: Error & { code: number; stdout: Buffer; stderr: Buffer }) => {
+      assert.equal(error.code, code);
+      assert.equal(error.stdout.length, 0);
+      assert.match(error.stderr.toString(), diagnostic);
+      assert.doesNotMatch(error.stderr.toString(), /MARK/);
+      return true;
+    }, args.join(" "));
+  }
+  for (const flag of ["--only", "--only="]) {
+    await reject(2, /Missing option value/, "MISSINGMARK.jsonl", flag, "-o", keep);
+  }
+  for (const role of ["system", "USER", "user,assistant", "BADMARK"]) {
+    await reject(2, /--only assistant or --only user/, "MISSINGMARK.jsonl", "--only", role, "-o", keep);
+  }
+  for (const role of ["user", "assistant"]) {
+    await reject(2, /--only once/, file, "--only=user", "--only", role, "-o", keep);
+  }
+  await reject(2, /visible message count \(2\)/, file, "--only=user", "--turns=1..3", "-o", keep);
+  await reject(2, /already exists/, file, "--only=user", "-o", keep);
+  await reject(4, /No user text/, file, "--turns=2..2", "--only=user", "--toc", "-o", keep);
+  await reject(4, /No assistant text/, "first.jsonl", "--only=assistant", "-o", "empty.pdf");
+  await writeFile(join(dir, file), pair + "\n{BADMARK");
+  await reject(4, /Cannot select --turns/, file, "--only=user", "--turns=1..1", "-o", keep);
+  await writeFile(join(dir, file), pair + "\n" + message("assistant", [{ type: "unknown" }]));
+  await reject(4, /Cannot select --turns/, file, "--only=user", "--turns=1..1", "-o", "partial.pdf");
+  await assert.rejects(convert(file, "--only=user"), unknownOption("convert"));
+  await assert.rejects(convert("list", "--only=user"), unknownOption("list"));
+  assert.deepEqual((await readdir(dir)).sort(), before);
+  assert.equal(await readFile(join(dir, keep), "utf8"), "original");
+
+  const { stderr } = await convert("review", file, "--only=user", "-o", "partial.pdf");
+  assert.match(stderr.toString(), /Incomplete import.*1 unsupported block/);
+  assert.deepEqual(pageLines(await readFile(join(dir, "partial.pdf"))), [
+    "Incomplete import. Some content was skipped.", "Conversation excerpt", "turns: 1", "USER", "PROMPTMARK",
+  ]);
 });
 
 test("review --turns counts visible headings, skipping blank and excluded records without pairing roles", async (t) => {
