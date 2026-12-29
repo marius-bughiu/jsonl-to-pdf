@@ -8,6 +8,7 @@ import { Readable } from "node:stream";
 import { StreamInput } from "../src/parser/jsonl-stream.js";
 import { claudeCodeAdapter } from "../src/adapters/claude-code.js";
 import { detectAdapter, getAdapter } from "../src/adapters/registry.js";
+import { selectReviewTurns } from "../src/commands/review.js";
 import { deriveTitle } from "../src/discovery/sessions.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -36,6 +37,20 @@ test("codex-exec is explicit and preserves first completion order by original ID
   assert.deepEqual(conv.turns, [{
     role: "assistant", blocks: ["Green", "Blue", "Green"].map((text) => ({ kind: "text", text })),
   }]);
+});
+
+test("review selection keeps a normalized Codex turn whole and never invents a user", async () => {
+  const adapter = getAdapter("codex-exec")!;
+  const conv = await adapter.load(execStream(
+    thread, start, completed("a", "Ready"),
+    { type: "item.completed", item: { type: "reasoning", text: "HIDDEN" } },
+    completed("b", "Bearer " + "Fictional".repeat(3)), end,
+  ), { review: true });
+  const range = { start: 1, end: 1 };
+  assert.deepEqual(selectReviewTurns(conv.turns, range, "assistant"), [{
+    role: "assistant", blocks: [{ kind: "text", text: "Ready" }, { kind: "text", text: "[redacted:bearer]" }],
+  }]);
+  assert.deepEqual(selectReviewTurns(conv.turns, range, "user"), []);
 });
 
 test("codex-exec counts each completion without a usable item type once", async () => {

@@ -1,6 +1,7 @@
 import { defineCommand } from "citty";
 import { stat } from "node:fs/promises";
 import { claudeCodeAdapter } from "../adapters/claude-code.js";
+import type { Turn } from "../model/ir.js";
 import { renderToPdf } from "../render/pdf.js";
 import { ExitCode, fail } from "../utils/exit.js";
 import { log, warnImportLoss } from "../utils/log.js";
@@ -21,6 +22,16 @@ function parseTurnRange(value: unknown) {
   return { start, end };
 }
 
+// Positions always refer to the masked, visible dialogue across both roles.
+export function selectReviewTurns(
+  turns: Turn[],
+  range?: { start: number; end: number },
+  only?: "assistant" | "user",
+) {
+  const selected = range ? turns.slice(range.start - 1, range.end) : turns;
+  return only ? selected.filter((turn) => turn.role === only) : selected;
+}
+
 export const reviewCommand = defineCommand({
   meta: {
     name: "review",
@@ -35,11 +46,16 @@ export const reviewCommand = defineCommand({
     turns: {
       type: "string",
       valueHint: "A..B",
-      description: "Keep one inclusive range of visible messages. Count role headings from 1.",
+      description: "Inclusive range. Count visible messages of both roles from 1.",
+    },
+    only: {
+      type: "string",
+      valueHint: "assistant|user",
+      description: "Keep one role after --turns. Omit for both.",
     },
     toc: {
       type: "boolean",
-      description: "Add a linked table of contents and page numbers. Number the excerpt from turn 1.",
+      description: "Linked table of contents and page numbers. Turns restart at 1.",
     },
     output: {
       type: "string",
@@ -51,6 +67,11 @@ export const reviewCommand = defineCommand({
   },
   async run({ args }) {
     const range = parseTurnRange(args.turns);
+    const only = args.only;
+    if (Array.isArray(only)) fail(ExitCode.BadArgs, "Pass --only once.");
+    if (only !== undefined && only !== "assistant" && only !== "user") {
+      fail(ExitCode.BadArgs, "Use --only assistant or --only user.");
+    }
     if (args._.length !== 1 || !args.file || args.file === "-") {
       fail(ExitCode.BadArgs, "Provide one local JSONL file for review.");
     }
@@ -65,16 +86,15 @@ export const reviewCommand = defineCommand({
       fail(ExitCode.ParseError, "Could not read the review input as Claude Code JSONL."),
     );
     if (conv.importLoss) warnImportLoss(conv.importLoss);
-    if (!conv.turns.length) {
-      fail(ExitCode.ParseError, "No user or assistant text remains for review.");
-    }
-    if (range) {
+    if (range && conv.turns.length) {
       if (conv.importLoss) fail(ExitCode.ParseError, "Cannot select --turns reliably after an incomplete import.");
       if (range.end > conv.turns.length) {
         fail(ExitCode.BadArgs, `--turns exceeds the visible message count (${conv.turns.length}).`);
       }
-      // Review has already excluded non-dialogue and masked each visible message.
-      conv.turns = conv.turns.slice(range.start - 1, range.end);
+    }
+    conv.turns = selectReviewTurns(conv.turns, range, only);
+    if (!conv.turns.length) {
+      fail(ExitCode.ParseError, `No ${only ?? "user or assistant"} text remains for review.`);
     }
 
     await writeExport(args.output, conv.id, (output) => renderToPdf(conv, {

@@ -83,7 +83,7 @@ On **main**, identical rows include an ID suffix. With `--redact`, the picker hi
 Both npm 1.0.3 and **main** report `1.0.3`. Check the same CLI you plan to use for the export.
 
 1. Run `jsonl-to-pdf --help` and find `review` under **COMMANDS**.
-2. Run `jsonl-to-pdf review --help`. Check that **USAGE** names `jsonl-to-pdf review` and that `--output` is marked **(required)**. To select a range, also check that this same help lists `--turns`.
+2. Run `jsonl-to-pdf review --help`. Check that **USAGE** names `jsonl-to-pdf review` and that `--output` is marked **(required)**. Verify that each flag you plan to use, including `--turns` and `--only`, appears there.
 
 **If either check fails, stop before sharing.** npm 1.0.3 lacks `review` and shows `convert` help with a successful exit code. Never use `convert --review`. Older builds can silently ignore unknown flags.
 
@@ -111,7 +111,16 @@ jsonl-to-pdf review six.jsonl --turns 3..4 -o pair.pdf
 
 Count from 1 in the order plain `review` shows the masked messages. Each role heading counts once, even with multiple text blocks or consecutive messages from the same role. Blank lines and omitted records take no position. `--turns 1..1` keeps just the first message.
 
-Use positive whole numbers without leading zeros. A repeated, invalid or out-of-bounds range exits with code 2. If malformed lines or unsupported blocks cause an incomplete import, plain `review` warns and keeps the remaining text. With `--turns`, it exits with code 4 because positions may have shifted. Both modes exit with code 4 if no visible text remains. These errors write no PDF.
+By default, `review` keeps both roles. Use `--only user` for prompts or `--only assistant` for replies. The range always applies first, regardless of flag order.
+
+```bash
+jsonl-to-pdf review six.jsonl --only user -o questions.pdf
+jsonl-to-pdf review six.jsonl --turns 3..6 --only assistant --toc -o answers.pdf
+```
+
+The first PDF keeps messages 1, 3 and 5. The second keeps messages 4 and 6 and labels them **1. ASSISTANT** and **2. ASSISTANT** in both the table of contents and the text.
+
+Pass each flag once. Use positive whole numbers without leading zeros for `--turns`. Invalid or repeated options and out-of-bounds ranges exit with code 2. If malformed lines or unsupported blocks cause an incomplete import, `review` warns and keeps the remaining matching text. With `--turns`, it exits with code 4 because positions may have shifted. If no text matches, `review` also exits with code 4. These errors write no PDF.
 
 **Inspect the PDF and check the filename before sharing.** Messages can quote tool output, paths, personal details or secrets that masking misses.
 
@@ -275,7 +284,7 @@ Claude Code writes one JSONL per session at `~/.claude/projects/<encoded-cwd>/<s
 - Adapters for **Aider**, **Cursor Compose**, **Gemini CLI**
 - HTML output (for inline web sharing) and a static viewer
 - Syntax highlighting for code blocks (Shiki tokens)
-- Filtering by role or tool (`--only assistant`, `--exclude-tool Bash`)
+- Filtering full exports by role or tool (`--exclude-tool Bash`)
 
 Open an issue if you have an agent that writes JSONL we should support.
 
