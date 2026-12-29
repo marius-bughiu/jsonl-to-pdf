@@ -176,6 +176,28 @@ test("tool_result becomes toolResult block", async () => {
   }
 });
 
+test("tool exclusions match original names and IDs without retaining them in masked output", async () => {
+  const first = "ghp_" + "A".repeat(26);
+  const second = "ghp_" + "B".repeat(26);
+  const stream = execStream(
+    { type: "assistant", message: { role: "assistant", content: [
+      { type: "tool_use", id: first, name: first, input: "omitted" },
+      { type: "tool_use", id: second, name: second, input: "retained" },
+    ] } },
+    { type: "user", message: { role: "user", content: [
+      { type: "tool_result", tool_use_id: second, content: second },
+      { type: "tool_result", tool_use_id: first, content: "omitted" },
+    ] } },
+  );
+  const conv = await claudeCodeAdapter.load(stream, { redact: true, excludeTools: new Set([first]) });
+  const mask = "[redacted:github-token]";
+  assert.deepEqual(conv.turns.flatMap((turn) => turn.blocks), [
+    { kind: "toolCall", id: mask, name: mask, input: "retained" },
+    { kind: "toolResult", toolCallId: mask, output: mask, isError: false },
+  ]);
+  assert.doesNotMatch(JSON.stringify(conv), /ghp_|omitted/);
+});
+
 test("sub-agent is inlined at the Task tool_use", async () => {
   const conv = await claudeCodeAdapter.load(fixturePath);
   // Find the assistant turn that has the Task call AND a subagent block.
@@ -253,4 +275,21 @@ test("redaction happens before shortening picker titles, fallback titles and att
   assert.match(conv.title!, /\[redacted:github-token\]/);
   assert.doesNotMatch(JSON.stringify([conv, picker]), /ghp_/);
   assert.equal((await deriveTitle(path)).firstUserMessage, message.content);
+});
+
+test("tool exclusions keep independent pairs in a stream with mixed session and agent IDs", async () => {
+  const call = (id: string, name: string) => ({
+    sessionId: id, agentId: id, type: "assistant",
+    message: { role: "assistant", content: [{ type: "tool_use", id, name }] },
+  });
+  const result = (id: string) => ({
+    sessionId: id, agentId: id, type: "user",
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: id }] },
+  });
+  const stream = execStream(call("a", "Bash"), call("b", "Read"), result("b"), result("a"));
+  const conv = await claudeCodeAdapter.load(stream, { excludeTools: new Set(["Bash"]) });
+  assert.deepEqual(conv.turns.flatMap((t) => t.blocks), [
+    { kind: "toolCall", id: "b", name: "Read", input: undefined },
+    { kind: "toolResult", toolCallId: "b", output: "b", isError: false },
+  ]);
 });

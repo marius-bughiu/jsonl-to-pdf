@@ -1969,3 +1969,235 @@ test("review requires one explicit input and one new file without fallback or pa
   assert.equal(await readFile(join(dir, "KEEPMARK.pdf"), "utf8"), "original");
   assert.deepEqual((await readdir(dir)).sort(), before.sort());
 });
+
+function tool(id: string, name: string, input = "") {
+  return { type: "tool_use", id, name, input };
+}
+
+function result(tool_use_id: string, content: string, is_error = false) {
+  return { type: "tool_result", tool_use_id, content, is_error };
+}
+
+test("--exclude-tool pairs original IDs before masking, preserves siblings and indexes visible turns", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const a = "ghp_" + "A".repeat(26);
+  const b = "ghp_" + "B".repeat(26);
+  const source = [
+    message("user", "Please check the map."),
+    message("assistant", [
+      root, tool(a, "Bash", "DROPINPUT"), tool(b, "bash", "KEEPINPUT"),
+      { type: "thinking", thinking: "THOUGHT" },
+    ]),
+    message("user", [result(a, "DROPERROR", true), result(b, "KEEPERROR\n" + "row\n".repeat(31) + "TAIL", true)]),
+    message("assistant", [tool("c", "mcp__atlas__list-files", "DROPSECOND")]),
+    message("user", [result("c", "DROPLIST")]),
+    message("user", [result(a, "DROPOUTPUT"), { type: "text", text: "Bash said hello. " + a }, wide]),
+    message("assistant", "Done."),
+  ].join("\n");
+  await writeFile(join(dir, "map.jsonl"), source);
+  const flags = ["--exclude-tool", "Bash", "--exclude-tool=mcp__atlas__list-files", "--toc", "-o", "-"];
+  for (const extra of [[], ["--redact", "--compact"]]) {
+    const { stdout, stderr } = await convert("convert", "map.jsonl", ...flags, ...extra);
+    const body = checkContents(stdout, ["USER", "ASSISTANT", "SYSTEM", "USER", "ASSISTANT"]);
+    assert.equal(body.flatMap((page) => page.images).length, 1);
+    assert.ok(pageLayout(stdout)[0].lines.some((line) => line.text === "Tool filter applied"));
+    const text = pageText(stdout);
+    assert.match(text, /Tool filter.*2 calls.*3 results/);
+    assert.match(text, /turns: 5.*Please check the map.*ROOT.*Tool: bash.*KEEPINPUT.*Result \(error\).*KEEPERROR.*4\. USERBash said hello.*Done\./);
+    assert.doesNotMatch(text + stderr, /DROP|Tool: Bash|mcp__|Incomplete import/);
+    if (extra.length) {
+      assert.match(text, /truncated, --compact.*\[redacted:github-token\]/);
+      assert.doesNotMatch(text + stderr, /ghp_|TAIL|THOUGHT/);
+    } else {
+      assert.match(text, /THOUGHT.*TAIL.*ghp_/);
+    }
+    // Changing only omitted data and repeating a name cannot change PDF bytes.
+    const input = extra.length ? ["--stdin", "--agent=claude-code"] : ["-"];
+    const pipe = convert(...input, ...flags, "--exclude-tool=Bash", ...extra);
+    pipe.child.stdin!.end(source.replaceAll("DROP", "DIFFERENT"));
+    assert.ok(stdout.equals((await pipe).stdout));
+  }
+
+  const original = await convert("map.jsonl", "--toc", "-o", "-");
+  assert.match(pageText(original.stdout), /DROPINPUT.*DROPERROR.*DROPLIST.*DROPOUTPUT/);
+  const none = await convert("map.jsonl", "--exclude-tool=Bas", "--toc", "-o", "-");
+  assert.match(none.stderr.toString(), /No tool calls matched/);
+  assert.ok(original.stdout.equals(none.stdout));
+});
+
+test("--exclude-tool uses each child's IDs and omits only the matched launcher's subtree", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const parent = join(dir, "tree");
+  await writeFile(parent + ".jsonl", [
+    message("assistant", [root, tool("a", "Bash"), task("b", "Trip"), { ...task("c", "Map"), name: "Agent" }]),
+    message("user", [result("a", "DROPROOT"), result("b", "DROPTASK"), result("c", "KEEPAGENT")]),
+  ].join("\n"));
+  const hidden = await child(parent, "trip", "Trip", [task("a", "Island"), { type: "text", text: "DROPCHILD" }]);
+  await child(hidden, "island", "Island", "DROPGRANDCHILD");
+  const kept = await child(parent, "map", "Map", "");
+  await writeFile(kept + ".jsonl", [
+    message("assistant", [tool("a", "Read"), tool("b", "Bash"), { ...task("c", "Hill"), name: "Agent" }]),
+    message("user", [result("a", "KEEPCHILD"), result("b", "DROPINNER", true)]),
+  ].join("\n"));
+  await child(kept, "hill", "Hill", "KEEPGRANDCHILD");
+
+  for (const mode of ["inline", "appendix"]) {
+    const { stdout } = await convert("tree.jsonl", "--exclude-tool=Task", "--exclude-tool=Bash",
+      "--subagents-mode", mode, "--toc", "-o", "-");
+    checkContents(stdout, ["ASSISTANT", "SYSTEM"]);
+    const text = pageText(stdout);
+    assert.doesNotMatch(text, /DROP|Trip|Island|Tool: Task|Tool: Bash|Unassigned/);
+    assert.match(text, /3 calls.*3 results.*1 sub-agent/);
+    for (const marker of ["KEEPCHILD", "KEEPAGENT", "KEEPGRANDCHILD"]) {
+      assert.equal(text.split(marker).length, 2);
+    }
+    assert.equal(text.includes("Appendix — Sub-agents"), mode === "appendix");
+  }
+  const other = await convert("tree.jsonl", "--exclude-tool=Agent", "-o", "-");
+  assert.match(pageText(other.stdout), /DROPGRANDCHILD.*DROPTASK/);
+  assert.doesNotMatch(pageText(other.stdout), /KEEP|Tool: Agent/);
+});
+
+test("--exclude-tool filters unassigned children locally and removes empty appendix entries", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const parent = join(dir, "map");
+  await writeFile(parent + ".jsonl", message("assistant", [root, tool("same", "Read")]));
+  const path = await child(parent, "loose", "", [tool("same", "Bash")]);
+  const flags = ["map.jsonl", "--exclude-tool=Bash", "--subagents-mode=appendix", "--toc", "-o", "-"];
+  const empty = await convert(...flags);
+  checkContents(empty.stdout, ["ASSISTANT"]);
+  assert.match(pageText(empty.stdout), /1 call and 0 results.*ROOT.*Tool: Read/);
+  assert.doesNotMatch(pageText(empty.stdout), /Unassigned|Appendix|see appendix|Tool: Bash/);
+
+  const output = message("user", [result("same", "CHILDMARK")]);
+  await writeFile(path + ".jsonl", output);
+  // The parent's call cannot resolve a child's orphan result.
+  await assert.rejects(convert(...flags), (error: Error & { code: number; stdout: Buffer; stderr: Buffer }) => {
+    assert.equal(error.code, 4);
+    assert.equal(error.stdout.length, 0);
+    assert.match(error.stderr.toString(), /no matching call/);
+    return true;
+  });
+  await writeFile(path + ".jsonl", [
+    output, message("assistant", [tool("same", "Bash")]), message("user", "Keep me"),
+  ].join("\n"));
+  const partial = await convert(...flags);
+  checkContents(partial.stdout, ["ASSISTANT", "SYSTEM"]);
+  assert.match(pageText(partial.stdout), /Tool: Read.*Unassigned.*Appendix.*Keep me/);
+  assert.doesNotMatch(pageText(partial.stdout), /CHILDMARK|Tool: Bash/);
+});
+
+test("--exclude-tool rejects unsafe pairings and empty output before writing", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const file = join(dir, "map.jsonl");
+  const call = message("assistant", [tool("a", "Bash")]);
+  const answer = message("user", [result("a", "OUTPUTMARK")]);
+  await writeFile(join(dir, "old.pdf"), "original");
+  async function reject(reason: RegExp, output: string, name = "Bash") {
+    await assert.rejects(convert("map.jsonl", "--exclude-tool", name, "--toc", "-o", output),
+      (error: Error & { code: number; stdout: Buffer; stderr: Buffer }) => {
+        assert.equal(error.code, 4);
+        assert.equal(error.stdout.length, 0);
+        assert.match(error.stderr.toString(), reason);
+        assert.doesNotMatch(error.stderr.toString(), /Rendering|MARK/);
+        return true;
+      });
+  }
+  await writeFile(file, [call, answer].join("\n"));
+  for (const out of ["-", "new.pdf", "old.pdf"]) await reject(/excluded by filters/, out);
+  const pipe = convert("-", "--compact", "--exclude-tool=Bash");
+  pipe.child.stdin!.end([call, answer, message("assistant", [{ type: "thinking", thinking: "MARK" }])].join("\n"));
+  await assert.rejects(pipe, { code: 4, stdout: Buffer.alloc(0) });
+  const prompt = message("user", "PROMPTMARK");
+  for (const bad of [
+    answer, message("user", [result("", "MARK")]), message("assistant", [tool(" ", "Bash")]),
+    message("assistant", [tool("a", "")]), [call, answer, call].join("\n"),
+    message("user", [{ type: "tool_result", content: "MARK" }]),
+    message("assistant", [{ type: "tool_use", name: "Bash", id: 1 }]),
+    [call, answer, message("assistant", [tool("a", "Read")])].join("\n"),
+  ]) {
+    await writeFile(file, prompt + "\n" + bad);
+    await reject(/Cannot apply --exclude-tool/, "-");
+  }
+  await writeFile(file, [prompt, message("assistant", [task("a", "Trip")])].join("\n"));
+  const path = await child(join(dir, "map"), "unknown", "Other", "CHILDMARK");
+  await reject(/unassigned sub-agent/i, "new.pdf", "Task");
+  await writeFile(path + ".meta.json", JSON.stringify({ description: "Trip" }));
+  await writeFile(file, message("assistant", [root, task("a", "Trip"), { ...task("b", "Trip"), name: "Agent" }]));
+  await reject(/unassigned sub-agent/i, "-", "Agent");
+  const skipped = await convert("map.jsonl", "--exclude-tool=Agent", "--no-subagents", "-o", "-");
+  assert.match(pageText(skipped.stdout), /ROOT.*Tool: Task/);
+  assert.equal(await readFile(join(dir, "old.pdf"), "utf8"), "original");
+  assert.deepEqual((await readdir(dir)).sort(), ["first.jsonl", "map", "map.jsonl", "old.pdf", "second.jsonl"]);
+});
+
+test("--exclude-tool requires exact names and an explicit Claude input before discovery", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const flag = "--exclude-tool=Bash";
+  await assert.rejects(convert("list", flag), unknownOption("list"));
+  await assert.rejects(convert("review", "first.jsonl", flag, "-o", "new.pdf"), unknownOption("review"));
+  for (const args of [
+    [flag], ["--current", flag], ["--agent=codex-exec", "-", flag], ["--agent=other", "missing.jsonl", flag],
+    ["missing.jsonl", "--agent", "codex-exec", flag], ["missing.jsonl", "--exclude-tool"],
+    ["missing.jsonl", "--exclude-tool", "-"], ["missing.jsonl", "--no-exclude-tool"],
+    ...["", " ", " Bash", "Bash ", "Ba sh", "Bash,Read", "Ba*", "/Bash/", "-x", "Bash=Read", "Bad\nMARK"]
+      .map((name) => ["missing.jsonl", flag, "--exclude-tool=" + name]),
+  ]) {
+    await assert.rejects(convert("convert", ...args, "-o", "new.pdf"),
+      (error: Error & { code: number; stdout: Buffer; stderr: Buffer }) => {
+        assert.equal(error.code, 2);
+        assert.equal(error.stdout.length, 0);
+        assert.doesNotMatch(error.stderr.toString(), /missing.jsonl|Parsing|Rendering|MARK/);
+        return true;
+      }, args.join(" "));
+  }
+  assert.deepEqual((await readdir(dir)).sort(), ["first.jsonl", "second.jsonl"]);
+  assert.match((await convert("convert", "--help")).stdout.toString(), /--exclude-tool.*exact.*repeat/i);
+});
+
+for (const key of ["sessionId", "agentId"]) {
+  test(`--exclude-tool rejects conflicting ${key} values for one tool ID before output`, async (t) => {
+    const { dir, convert } = await fixture(t);
+    // These different original identifiers have the same display mask.
+    const a = "ghp_" + "A".repeat(26);
+    const b = "ghp_" + "B".repeat(26);
+    const call = (id?: string) => JSON.stringify({
+      type: "assistant", sessionId: "synthetic", [key]: id,
+      message: { role: "assistant", content: [root, tool("x", "Bash")] },
+    });
+    const answer = (id?: string) => JSON.stringify({
+      type: "user", sessionId: "synthetic", [key]: id,
+      message: { role: "user", content: [result("x", "OUTPUTMARK", true)] },
+    });
+    const conflict = [call(a), answer(b)].join("\n");
+    await writeFile(join(dir, "mixed.jsonl"), conflict);
+    const full = await convert("mixed.jsonl", "-o", "-");
+    assert.match(pageText(full.stdout), /ROOT.*Tool: Bash.*OUTPUTMARK/);
+
+    for (const [input, output, source] of [
+      ["mixed.jsonl", "new.pdf", ""],
+      ["-", "-", [answer(b), call(a)].join("\n")],
+      // A call without metadata cannot bridge two explicitly different owners.
+      ["--stdin", "new.pdf", [call(), answer(a), answer(b)].join("\n")],
+    ]) {
+      const job = convert(input, "--redact", "--exclude-tool=Bash", "-o", output);
+      if (source) job.child.stdin!.end(source);
+      await assert.rejects(job, (error: Error & { code: number; stdout: Buffer; stderr: Buffer }) => {
+        assert.equal(error.code, 4);
+        assert.equal(error.stdout.length, 0);
+        assert.match(error.stderr.toString(), new RegExp(`Cannot apply --exclude-tool.*conflicting ${key}`, "i"));
+        assert.doesNotMatch(error.stderr.toString(), /ghp_|MARK|Rendering/);
+        return true;
+      });
+    }
+    assert.deepEqual((await readdir(dir)).sort(), ["first.jsonl", "mixed.jsonl", "second.jsonl"]);
+
+    for (const lines of [[call(a), answer()], [call(), answer(a)], [call(a), answer(a)]]) {
+      const pipe = convert("-", "--exclude-tool=Bash", "-o", "-");
+      pipe.child.stdin!.end(lines.join("\n"));
+      const text = pageText((await pipe).stdout);
+      assert.match(text, /1 call and 1 result.*ROOT/);
+      assert.doesNotMatch(text, /MARK|Tool: Bash/);
+    }
+  });
+}

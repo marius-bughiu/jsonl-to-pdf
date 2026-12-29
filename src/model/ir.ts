@@ -43,4 +43,5 @@ export interface NormalizedConversation {
   turns: Turn[];
   importLoss?: ImportLoss;
   filteredThinking?: boolean;
+  toolFilter?: { calls: number; results: number; subagents: number };
 }

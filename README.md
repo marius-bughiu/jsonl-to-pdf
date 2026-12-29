@@ -124,6 +124,34 @@ Pass each flag once. Use positive whole numbers without leading zeros for `--tur
 
 **Inspect the PDF and check the filename before sharing.** Messages can quote tool output, paths, personal details or secrets that masking misses.
 
+### Omit noisy tools from a full export
+
+Run `jsonl-to-pdf convert --help` with the binary you plan to use. Check that it lists **`--exclude-tool`** before relying on it. Older builds, including npm 1.0.3, can silently ignore unknown options. The version number alone cannot confirm support.
+
+For example, save this fictional Claude Code log as `atlas.jsonl`.
+
+```jsonl
+{"type":"user","sessionId":"atlas","message":{"role":"user","content":"Which island is on the map?"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Checking the map."},{"type":"tool_use","id":"a","name":"Bash","input":{"command":"ls"}},{"type":"tool_use","id":"b","name":"Read","input":{"file_path":"map.txt"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"map.txt"},{"type":"tool_result","tool_use_id":"b","content":"Fern Island"}]}}
+{"type":"assistant","message":{"role":"assistant","content":"The map shows Fern Island."}}
+```
+
+```bash
+jsonl-to-pdf convert atlas.jsonl --exclude-tool Bash --toc -o map.pdf
+jsonl-to-pdf convert - --exclude-tool Bash --exclude-tool Read -o short.pdf < atlas.jsonl
+```
+
+The first PDF keeps the `Read` call and its result alongside the conversation. The second keeps just the three messages. Both keep the quoted island name. **Filtering is for readability. It does not remove quotes or guarantee privacy.** Check the text, images, properties and filename before sharing, even with `--redact`.
+
+Use one exact, case-sensitive name per flag. Names can contain ASCII letters, digits, underscores and hyphens, with no leading hyphen. Repeating a name has no extra effect. Use an explicit Claude Code file or stdin. The picker, `--current`, `codex-exec`, `list` and `review` do not support this option.
+
+Each included transcript uses its own original call IDs before masking. A call and its results may omit `sessionId` or `agentId`. If supplied values conflict within that group, conversion exits with code 4 before writing a PDF. For Claude Code logs without session IDs, pass `--agent claude-code` to skip auto-detection.
+
+Excluding a call removes all matching results, including errors. Other blocks stay in order. Empty turns disappear before numbering. The cover counts omissions and `--toc` marks the index. If nothing matches, stderr tells you and the PDF stays unchanged.
+
+Excluding `Task` or `Agent` also omits its uniquely linked child and all descendants, inline or in the appendix. An unassigned child makes launcher filtering unsafe. Use `--no-subagents` to skip all child files. Invalid options exit with code 2. Missing or duplicate call IDs, unnamed calls, results without a unique call, unsafe child matches and empty exports exit with code 4. These errors write no PDF.
+
 ### Find a turn on paper
 
 On **main**, check the exact command you plan to use for `--toc` with `jsonl-to-pdf review --help` or `jsonl-to-pdf convert --help`. npm 1.0.3 lacks this flag and can ignore unknown options. For excerpts, also [verify review support](#review-a-text-only-excerpt-before-sharing).
@@ -195,6 +223,7 @@ Specify `-o` or `--output` at most once. On **main**, extra files, conflicting i
 | `--no-subagents` | Skip the conversations of any sub-agents the main agent spawned. |
 | `--subagents-mode <mode>` | Render sub-agents inline (default), in an `appendix`, or omit them with `none`. |
 | `--compact` | Hide thinking blocks and trim long tool I/O to ~30 lines. |
+| `--exclude-tool <name>` | [Omit a tool and its results](#omit-noisy-tools-from-a-full-export) by exact name. Repeat for more tools. Claude Code file or stdin only. |
 | `--no-thinking` | Hide assistant *thinking* blocks only. |
 | `--dark` | Dark theme. Looks great on a screen, less great on paper. |
 | `--toc` | Add a [linked table of contents and printed page numbers](#find-a-turn-on-paper). Also available with `review`. |
@@ -284,7 +313,7 @@ Claude Code writes one JSONL per session at `~/.claude/projects/<encoded-cwd>/<s
 - Adapters for **Aider**, **Cursor Compose**, **Gemini CLI**
 - HTML output (for inline web sharing) and a static viewer
 - Syntax highlighting for code blocks (Shiki tokens)
-- Filtering full exports by role or tool (`--exclude-tool Bash`)
+- Filtering full exports by role
 
 Open an issue if you have an agent that writes JSONL we should support.
 

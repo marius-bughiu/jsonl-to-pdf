@@ -1,4 +1,4 @@
-import type { Role } from "../model/ir.js";
+import type { NormalizedConversation, Role } from "../model/ir.js";
 import { contentWidth, type Doc } from "./flow.js";
 import { fonts } from "./fonts.js";
 import type { Theme } from "./theme.js";
@@ -10,7 +10,7 @@ export interface Contents {
 
 // Each visible main heading takes exactly one row. Reserve the front pages
 // before laying out the body so even the first recorded page is absolute.
-export function reserveContents(doc: Doc, theme: Theme, turns: number, incomplete: boolean): Contents {
+export function reserveContents(doc: Doc, theme: Theme, conv: NormalizedConversation): Contents {
   const { page: { height, width, margin }, fontSize, palette } = theme;
   const rowHeight = 21;
   const top = margin + 68;
@@ -21,7 +21,7 @@ export function reserveContents(doc: Doc, theme: Theme, turns: number, incomplet
   const entries: { label: string; page: number }[] = [];
 
   // The document already has a first page. Leave the cursor on the cover.
-  for (let i = 0; i < turns; i += perPage) doc.addPage();
+  for (let i = 0; i < conv.turns.length; i += perPage) doc.addPage();
 
   function right(text: string, edge: number, y: number) {
     doc.text(text, edge - doc.widthOfString(text), y, { lineBreak: false });
@@ -35,8 +35,9 @@ export function reserveContents(doc: Doc, theme: Theme, turns: number, incomplet
     const range = start + 1 === end ? `Turn ${end}` : `Turns ${start + 1}–${end}`;
     right(range, width - margin, margin + 11);
     // A link may take the reader past the notice on the cover.
-    if (incomplete) {
-      doc.fillColor(palette.accent).text("Incomplete import", margin, margin + 29, { lineBreak: false });
+    const notices = [conv.importLoss && "Incomplete import", conv.toolFilter && "Tool filter applied"].filter(Boolean);
+    if (notices.length) {
+      doc.fillColor(palette.accent).text(notices.join(" · "), margin, margin + 29, { lineBreak: false });
     }
 
     for (let i = start; i < end; i++) {
