@@ -70,15 +70,90 @@ export const claudeCodeAdapter: Adapter = {
   },
   async load(input, opts = {}): Promise<NormalizedConversation> {
     const state: LoadState = { files: 0 };
+    if (opts.excludeTools?.size) state.tools = new Map();
     const conv = await loadClaudeCode(input, opts, state);
+    if (state.tools && opts.excludeTools) filterTools(conv, opts.excludeTools, state.tools);
     return { ...conv, importLoss: state.loss, filteredThinking: state.filteredThinking };
   },
 };
+
+// Block identity survives masking, even when the displayed IDs or names collide.
+type OriginalTools = Map<Block, { id?: string; name?: string; child?: Block }>;
 
 interface LoadState {
   files: number;
   loss?: ImportLoss;
   filteredThinking?: boolean;
+  tools?: OriginalTools;
+}
+
+export class ToolFilterError extends Error {
+  constructor(reason: string) {
+    super(`Cannot apply --exclude-tool. ${reason}`);
+  }
+}
+
+function filterTools(root: NormalizedConversation, names: ReadonlySet<string>, tools: OriginalTools) {
+  const counts = { calls: 0, results: 0, subagents: 0 };
+  const excludeLauncher = names.has("Task") || names.has("Agent");
+
+  function visit(conv: NormalizedConversation) {
+    // See all calls in this transcript before resolving even the first result.
+    const calls = new Map<string, boolean>();
+    const excludedChildren = new Set<Block>();
+    for (const turn of conv.turns) {
+      for (const block of turn.blocks) {
+        if (block.kind !== "toolCall") continue;
+        const { id, name, child } = tools.get(block) ?? {};
+        if (typeof id !== "string" || !id.trim() || typeof name !== "string" || !name.trim()) {
+          throw new ToolFilterError("Every tool call needs a name and a nonblank ID.");
+        }
+        if (calls.has(id)) throw new ToolFilterError("Duplicate tool call ID in one transcript.");
+        const omit = names.has(name);
+        calls.set(id, omit);
+        if (child && omit) excludedChildren.add(child);
+      }
+    }
+
+    function keep(block: Block): boolean {
+      if (block.kind === "toolCall" || block.kind === "toolResult") {
+        const id = tools.get(block)?.id;
+        const omit = typeof id === "string" ? calls.get(id) : undefined;
+        if (omit === undefined) {
+          throw new ToolFilterError("A tool result has no matching call in its transcript.");
+        }
+        if (!omit) return true;
+        if (block.kind === "toolCall") counts.calls++;
+        else counts.results++;
+        return false;
+      }
+      if (block.kind === "subagent") {
+        if (block.unassigned && excludeLauncher) {
+          throw new ToolFilterError("An unassigned sub-agent could belong to an excluded launcher. Try --no-subagents.");
+        }
+        if (excludedChildren.has(block)) {
+          counts.subagents++;
+          return false;
+        }
+        visit(block.conversation);
+        return block.conversation.turns.length > 0;
+      }
+      return true;
+    }
+
+    conv.turns = conv.turns.filter((turn) => {
+      const { blocks } = turn;
+      turn.blocks = blocks.filter(keep);
+      // Only a remaining result makes a user message a system turn.
+      if (blocks.some((b) => b.kind === "toolResult") && !turn.blocks.some((b) => b.kind === "toolResult")) {
+        turn.role = "user";
+      }
+      return turn.blocks.length > 0;
+    });
+  }
+
+  visit(root);
+  if (counts.calls) root.toolFilter = counts;
 }
 
 async function loadClaudeCode(
@@ -248,6 +323,7 @@ async function loadClaudeCode(
             const name = scrub(cb.name ?? "tool");
             const input = doRedact ? redactDeep(cb.input) : cb.input;
             const call: Block = { kind: "toolCall", id, name, input };
+            state.tools?.set(call, { id: cb.id, name: cb.name });
             blocks.push(call);
             if (
               candidates.size && (name === "Task" || name === "Agent") &&
@@ -291,12 +367,14 @@ async function loadClaudeCode(
             if (review) continue;
             isToolResult = true;
             const out = stringifyToolResult(cb.content);
-            blocks.push({
+            const result: Block = {
               kind: "toolResult",
               toolCallId: scrub(cb.tool_use_id ?? ""),
               output: scrub(out),
               isError: cb.is_error === true,
-            });
+            };
+            state.tools?.set(result, { id: cb.tool_use_id });
+            blocks.push(result);
           } else if (cb?.type === "text" && typeof cb.text === "string") {
             if (cb.text.trim()) {
               const text = scrub(cb.text);
@@ -337,6 +415,8 @@ async function loadClaudeCode(
   for (const candidate of candidates.values()) {
     if (!candidate?.call) continue;
     matches.set(candidate.call, candidate.child);
+    const tool = state.tools?.get(candidate.call);
+    if (tool) tool.child = candidate.child;
     unassigned.delete(candidate.child);
   }
   if (matches.size) {

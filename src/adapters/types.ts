@@ -6,6 +6,7 @@ export interface AdapterOptions {
   review?: boolean;
   includeSubagents?: boolean;
   includeThinking?: boolean;
+  excludeTools?: ReadonlySet<string>;
   redact?: boolean;
 }
 

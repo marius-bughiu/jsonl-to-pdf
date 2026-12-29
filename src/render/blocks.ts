@@ -425,7 +425,7 @@ export function renderConversation(
   conv: NormalizedConversation,
   opts: RenderOptions,
 ): void {
-  const contents = opts.toc ? reserveContents(doc, theme, conv.turns.length, !!conv.importLoss) : undefined;
+  const contents = opts.toc ? reserveContents(doc, theme, conv) : undefined;
   renderCover(doc, theme, conv);
 
   for (const turn of conv.turns) {
@@ -445,6 +445,15 @@ function renderCover(doc: Doc, theme: Theme, conv: NormalizedConversation): void
   if (conv.importLoss) {
     flowProse(doc, theme, box, { font: "bodyBold", size: theme.fontSize.h1, color: p.accent },
       "Incomplete import. Some content was skipped.");
+    spacer(doc, theme, 6);
+  }
+  if (conv.toolFilter) {
+    const { calls, results, subagents } = conv.toolFilter;
+    const count = (n: number, label: string) => `${n} ${label}${n === 1 ? "" : "s"}`;
+    let notice = `Tool filter removed ${count(calls, "call")} and ${count(results, "result")}.`;
+    if (subagents) notice += ` Also omitted ${count(subagents, "sub-agent")} with all nested transcripts.`;
+    flowProse(doc, theme, box, { font: "bodyBold", size: theme.fontSize.body, color: p.accent },
+      notice);
     spacer(doc, theme, 6);
   }
   flowProse(doc, theme, box, { font: "bodyBold", size: theme.fontSize.title, color: p.fg },

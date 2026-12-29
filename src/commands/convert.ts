@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import { realpath, stat } from "node:fs/promises";
 import { basename, isAbsolute, resolve } from "node:path";
 import { detectAdapter, getAdapter } from "../adapters/registry.js";
+import { ToolFilterError } from "../adapters/claude-code.js";
 import type { Adapter } from "../adapters/types.js";
 import { StreamInput } from "../parser/jsonl-stream.js";
 import { renderToPdf } from "../render/pdf.js";
@@ -12,6 +13,18 @@ import { log, warnImportLoss } from "../utils/log.js";
 import { redact } from "../utils/redact.js";
 import { pickSession } from "../interactive/picker.js";
 import { findCurrentSession } from "../discovery/sessions.js";
+
+function parseExcludedTools(value: unknown): Set<string> | undefined {
+  if (value === undefined) return undefined;
+  const names = new Set<string>();
+  for (const name of Array.isArray(value) ? value : [value]) {
+    if (typeof name !== "string" || !/^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(name)) {
+      fail(ExitCode.BadArgs, "Use one exact name per --exclude-tool. Use letters, digits, _ or - without a leading hyphen.");
+    }
+    names.add(name);
+  }
+  return names;
+}
 
 export const convertCommand = defineCommand({
   meta: {
@@ -46,6 +59,11 @@ export const convertCommand = defineCommand({
     compact: {
       type: "boolean",
       description: "Hide thinking blocks and trim long tool I/O.",
+    },
+    "exclude-tool": {
+      type: "string",
+      valueHint: "name",
+      description: "Omit calls and results by exact, case-sensitive name. Repeat for more tools. Claude Code file or stdin only.",
     },
     thinking: {
       type: "boolean",
@@ -96,6 +114,13 @@ export const convertCommand = defineCommand({
     const inputCount = args._.length + Number(args.stdin === true) + Number(args.current === true);
     if (inputCount > 1 || Array.isArray(args.stdin) || Array.isArray(args.current)) {
       fail(ExitCode.BadArgs, "Choose stdin, a file or --current as the only input.");
+    }
+    const excludeTools = parseExcludedTools(args["exclude-tool"]);
+    if (excludeTools && (
+      args.current === true || (!filePath && args.stdin !== true) ||
+      (args.agent !== undefined && args.agent !== "claude-code")
+    )) {
+      fail(ExitCode.BadArgs, "Use --exclude-tool with one explicit Claude Code file or stdin (-).");
     }
     const forced = args.agent ? getAdapter(args.agent) : null;
     if (forced?.id === "codex-exec") {
@@ -152,19 +177,25 @@ export const convertCommand = defineCommand({
       includeSubagents,
       includeThinking,
       redact: doRedact,
+      excludeTools,
     }).catch((error: unknown) => {
+      if (error instanceof ToolFilterError) fail(ExitCode.ParseError, error.message);
       // Filesystem errors can contain the original path, including a masked ID.
       if (interactive) fail(ExitCode.ParseError, "Could not read the selected session.");
       throw error;
     });
     if (conv.importLoss) warnImportLoss(conv.importLoss);
     if (!conv.turns.length) {
+      if (conv.toolFilter) {
+        fail(ExitCode.ParseError, "All exportable content was excluded by filters. Try without --exclude-tool.");
+      }
       if (conv.filteredThinking) {
         fail(ExitCode.ParseError, "All exportable content was excluded by filters. Try without --no-thinking or --compact.");
       }
       const note = includeSubagents ? "" : " Sub-agents were excluded by filters.";
       fail(ExitCode.ParseError, "No exportable turns found." + note);
     }
+    if (excludeTools && !conv.toolFilter) log.warn("No tool calls matched --exclude-tool.");
     log.dim(`  → ${conv.turns.length} turns`);
 
     const render = (output: string) => renderToPdf(conv, {
