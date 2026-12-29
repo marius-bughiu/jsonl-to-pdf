@@ -146,7 +146,9 @@ The first PDF keeps the `Read` call and its result alongside the conversation. T
 
 Use one exact, case-sensitive name per flag. Names can contain ASCII letters, digits, underscores and hyphens, with no leading hyphen. Repeating a name has no extra effect. Use an explicit Claude Code file or stdin. The picker, `--current`, `codex-exec`, `list` and `review` do not support this option.
 
-Each included transcript uses its own original call IDs before masking. All matching results, including errors, go with the call. Other blocks stay in order. Empty turns disappear before numbering. The cover counts omissions and `--toc` marks the index. If nothing matches, stderr tells you and the PDF stays unchanged.
+Each included transcript uses its own original call IDs before masking. A call and its results may omit `sessionId` or `agentId`. If supplied values conflict within that group, conversion exits with code 4 before writing a PDF. For Claude Code logs without session IDs, pass `--agent claude-code` to skip auto-detection.
+
+Excluding a call removes all matching results, including errors. Other blocks stay in order. Empty turns disappear before numbering. The cover counts omissions and `--toc` marks the index. If nothing matches, stderr tells you and the PDF stays unchanged.
 
 Excluding `Task` or `Agent` also omits its uniquely linked child and all descendants, inline or in the appendix. An unassigned child makes launcher filtering unsafe. Use `--no-subagents` to skip all child files. Invalid options exit with code 2. Missing or duplicate call IDs, unnamed calls, results without a unique call, unsafe child matches and empty exports exit with code 4. These errors write no PDF.
 

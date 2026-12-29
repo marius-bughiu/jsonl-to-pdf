@@ -78,7 +78,8 @@ export const claudeCodeAdapter: Adapter = {
 };
 
 // Block identity survives masking, even when the displayed IDs or names collide.
-type OriginalTools = Map<Block, { id?: string; name?: string; child?: Block }>;
+type ToolScope = Pick<ClaudeLine, "sessionId" | "agentId">;
+type OriginalTools = Map<Block, ToolScope & { id?: string; name?: string; child?: Block }>;
 
 interface LoadState {
   files: number;
@@ -93,13 +94,29 @@ export class ToolFilterError extends Error {
   }
 }
 
+// Accumulate both IDs across the call and all its results, in any record order.
+// A call without metadata cannot bridge results from two different sessions.
+function checkToolScope(group: ToolScope, record: ToolScope) {
+  for (const key of ["sessionId", "agentId"] as const) {
+    const value = record[key];
+    if (value == null || value === "") continue;
+    if (typeof value !== "string" || !value.trim()) {
+      throw new ToolFilterError(`Invalid ${key} on a tool call or result.`);
+    }
+    if (group[key] !== undefined && group[key] !== value) {
+      throw new ToolFilterError(`Conflicting ${key} values for one tool call and its results.`);
+    }
+    group[key] = value;
+  }
+}
+
 function filterTools(root: NormalizedConversation, names: ReadonlySet<string>, tools: OriginalTools) {
   const counts = { calls: 0, results: 0, subagents: 0 };
   const excludeLauncher = names.has("Task") || names.has("Agent");
 
   function visit(conv: NormalizedConversation) {
     // See all calls in this transcript before resolving even the first result.
-    const calls = new Map<string, boolean>();
+    const calls = new Map<string, ToolScope & { omit: boolean }>();
     const excludedChildren = new Set<Block>();
     for (const turn of conv.turns) {
       for (const block of turn.blocks) {
@@ -110,19 +127,20 @@ function filterTools(root: NormalizedConversation, names: ReadonlySet<string>, t
         }
         if (calls.has(id)) throw new ToolFilterError("Duplicate tool call ID in one transcript.");
         const omit = names.has(name);
-        calls.set(id, omit);
+        calls.set(id, { omit });
         if (child && omit) excludedChildren.add(child);
       }
     }
 
     function keep(block: Block): boolean {
       if (block.kind === "toolCall" || block.kind === "toolResult") {
-        const id = tools.get(block)?.id;
-        const omit = typeof id === "string" ? calls.get(id) : undefined;
-        if (omit === undefined) {
+        const tool = tools.get(block);
+        const call = tool?.id && calls.get(tool.id);
+        if (!call) {
           throw new ToolFilterError("A tool result has no matching call in its transcript.");
         }
-        if (!omit) return true;
+        checkToolScope(call, tool);
+        if (!call.omit) return true;
         if (block.kind === "toolCall") counts.calls++;
         else counts.results++;
         return false;
@@ -323,7 +341,7 @@ async function loadClaudeCode(
             const name = scrub(cb.name ?? "tool");
             const input = doRedact ? redactDeep(cb.input) : cb.input;
             const call: Block = { kind: "toolCall", id, name, input };
-            state.tools?.set(call, { id: cb.id, name: cb.name });
+            state.tools?.set(call, { id: cb.id, name: cb.name, sessionId: v.sessionId, agentId: v.agentId });
             blocks.push(call);
             if (
               candidates.size && (name === "Task" || name === "Agent") &&
@@ -373,7 +391,7 @@ async function loadClaudeCode(
               output: scrub(out),
               isError: cb.is_error === true,
             };
-            state.tools?.set(result, { id: cb.tool_use_id });
+            state.tools?.set(result, { id: cb.tool_use_id, sessionId: v.sessionId, agentId: v.agentId });
             blocks.push(result);
           } else if (cb?.type === "text" && typeof cb.text === "string") {
             if (cb.text.trim()) {

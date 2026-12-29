@@ -276,3 +276,20 @@ test("redaction happens before shortening picker titles, fallback titles and att
   assert.doesNotMatch(JSON.stringify([conv, picker]), /ghp_/);
   assert.equal((await deriveTitle(path)).firstUserMessage, message.content);
 });
+
+test("tool exclusions keep independent pairs in a stream with mixed session and agent IDs", async () => {
+  const call = (id: string, name: string) => ({
+    sessionId: id, agentId: id, type: "assistant",
+    message: { role: "assistant", content: [{ type: "tool_use", id, name }] },
+  });
+  const result = (id: string) => ({
+    sessionId: id, agentId: id, type: "user",
+    message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: id }] },
+  });
+  const stream = execStream(call("a", "Bash"), call("b", "Read"), result("b"), result("a"));
+  const conv = await claudeCodeAdapter.load(stream, { excludeTools: new Set(["Bash"]) });
+  assert.deepEqual(conv.turns.flatMap((t) => t.blocks), [
+    { kind: "toolCall", id: "b", name: "Read", input: undefined },
+    { kind: "toolResult", toolCallId: "b", output: "b", isError: false },
+  ]);
+});

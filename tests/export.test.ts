@@ -2154,3 +2154,50 @@ test("--exclude-tool requires exact names and an explicit Claude input before di
   assert.deepEqual((await readdir(dir)).sort(), ["first.jsonl", "second.jsonl"]);
   assert.match((await convert("convert", "--help")).stdout.toString(), /--exclude-tool.*exact.*repeat/i);
 });
+
+for (const key of ["sessionId", "agentId"]) {
+  test(`--exclude-tool rejects conflicting ${key} values for one tool ID before output`, async (t) => {
+    const { dir, convert } = await fixture(t);
+    // These different original identifiers have the same display mask.
+    const a = "ghp_" + "A".repeat(26);
+    const b = "ghp_" + "B".repeat(26);
+    const call = (id?: string) => JSON.stringify({
+      type: "assistant", sessionId: "synthetic", [key]: id,
+      message: { role: "assistant", content: [root, tool("x", "Bash")] },
+    });
+    const answer = (id?: string) => JSON.stringify({
+      type: "user", sessionId: "synthetic", [key]: id,
+      message: { role: "user", content: [result("x", "OUTPUTMARK", true)] },
+    });
+    const conflict = [call(a), answer(b)].join("\n");
+    await writeFile(join(dir, "mixed.jsonl"), conflict);
+    const full = await convert("mixed.jsonl", "-o", "-");
+    assert.match(pageText(full.stdout), /ROOT.*Tool: Bash.*OUTPUTMARK/);
+
+    for (const [input, output, source] of [
+      ["mixed.jsonl", "new.pdf", ""],
+      ["-", "-", [answer(b), call(a)].join("\n")],
+      // A call without metadata cannot bridge two explicitly different owners.
+      ["--stdin", "new.pdf", [call(), answer(a), answer(b)].join("\n")],
+    ]) {
+      const job = convert(input, "--redact", "--exclude-tool=Bash", "-o", output);
+      if (source) job.child.stdin!.end(source);
+      await assert.rejects(job, (error: Error & { code: number; stdout: Buffer; stderr: Buffer }) => {
+        assert.equal(error.code, 4);
+        assert.equal(error.stdout.length, 0);
+        assert.match(error.stderr.toString(), new RegExp(`Cannot apply --exclude-tool.*conflicting ${key}`, "i"));
+        assert.doesNotMatch(error.stderr.toString(), /ghp_|MARK|Rendering/);
+        return true;
+      });
+    }
+    assert.deepEqual((await readdir(dir)).sort(), ["first.jsonl", "mixed.jsonl", "second.jsonl"]);
+
+    for (const lines of [[call(a), answer()], [call(), answer(a)], [call(a), answer(a)]]) {
+      const pipe = convert("-", "--exclude-tool=Bash", "-o", "-");
+      pipe.child.stdin!.end(lines.join("\n"));
+      const text = pageText((await pipe).stdout);
+      assert.match(text, /1 call and 1 result.*ROOT/);
+      assert.doesNotMatch(text, /MARK|Tool: Bash/);
+    }
+  });
+}
