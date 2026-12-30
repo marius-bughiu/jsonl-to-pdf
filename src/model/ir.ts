@@ -2,8 +2,8 @@ export type Block =
   | { kind: "text"; text: string }
   | { kind: "reasoning"; text: string }
   | { kind: "code"; lang?: string; text: string }
-  | { kind: "toolCall"; id: string; name: string; input: unknown }
-  | { kind: "toolResult"; toolCallId: string; output: string; isError?: boolean }
+  | { kind: "toolCall"; id: string; name: string; input: unknown; callNumber?: number }
+  | { kind: "toolResult"; toolCallId: string; output: string; isError?: boolean; callNumber?: number }
   | { kind: "attachment"; mime: string; name?: string; data: Uint8Array | string }
   | {
       kind: "subagent";
@@ -15,7 +15,8 @@ export type Block =
   | { kind: "marker"; label: string; detail?: string }
   | { kind: "custom"; adapterId: string; data: unknown };
 
-export type Role = "user" | "assistant" | "system";
+export type Speaker = "user" | "assistant";
+export type Role = Speaker | "system" | "sub-agents";
 
 export interface Turn {
   role: Role;
@@ -43,5 +44,6 @@ export interface NormalizedConversation {
   turns: Turn[];
   importLoss?: ImportLoss;
   filteredThinking?: boolean;
+  only?: Speaker;
   toolFilter?: { calls: number; results: number; subagents: number };
 }

@@ -124,6 +124,31 @@ Pass each flag once. Use positive whole numbers without leading zeros for `--tur
 
 **Inspect the PDF and check the filename before sharing.** Messages can quote tool output, paths, personal details or secrets that masking misses.
 
+### Filter a full export by speaker
+
+Run `jsonl-to-pdf convert --help` with the binary you plan to use. Check that **`--only` appears under `convert`**. Support in `review` alone is insufficient. Older builds can silently ignore options even when the version number matches.
+
+Save this fictional log as `garden.jsonl`. The last message contains a tool result and a follow-up prompt.
+
+```jsonl
+{"type":"user","sessionId":"garden","message":{"role":"user","content":"Where should the pond go?"}}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"Read","input":{"file_path":"plan.txt"}}]}}
+{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"Near the gate."},{"type":"text","text":"Mark it in blue."}]}}
+```
+
+```bash
+jsonl-to-pdf convert garden.jsonl --only user --no-subagents -o prompts.pdf
+jsonl-to-pdf convert - --only assistant --toc -o calls.pdf < garden.jsonl
+```
+
+The first PDF keeps both prompts, including “Mark it in blue.” Any images attached to the prompts stay with them. The second keeps the `Read` call and “Near the gate.” It also keeps assistant text, thinking and images when present. Call numbers link results to calls within each transcript without changing their order. Use `--compact` to hide thinking and shorten tool output, or [omit specific tools](#omit-noisy-tools-from-a-full-export) with `--exclude-tool`.
+
+The cover, PDF title and optional index say **User only** or **Assistant only**. Generated filenames start with `User_only` or `Assistant_only`. The index numbers the remaining main headings from 1. In child files, roles are local to each conversation. **USER** can be a prompt from the parent agent. A **SUB-AGENTS** heading keeps matching child messages visible when the launcher is hidden. Use `--no-subagents` for the main file alone. Stdin never loads children.
+
+Pass `--only` once with an explicit Claude Code file or stdin. Invalid or repeated `--only`, omitted input, `--current`, `--turns` and `--agent codex-exec` fail with code 2. Empty selections, conflicting roles, missing or duplicate call IDs, unmatched results, conflicting session or agent IDs for one call, and ambiguous launcher matches fail with code 4. These errors write no PDF.
+
+**Filtering is for readability.** Kept messages and images can quote omitted content. Masking remains optional with `--redact`. Inspect the PDF and filename before sharing.
+
 ### Omit noisy tools from a full export
 
 Run `jsonl-to-pdf convert --help` with the binary you plan to use. Check that it lists **`--exclude-tool`** before relying on it. Older builds, including npm 1.0.3, can silently ignore unknown options. The version number alone cannot confirm support.
@@ -223,6 +248,7 @@ Specify `-o` or `--output` at most once. On **main**, extra files, conflicting i
 | `--no-subagents` | Skip the conversations of any sub-agents the main agent spawned. |
 | `--subagents-mode <mode>` | Render sub-agents inline (default), in an `appendix`, or omit them with `none`. |
 | `--compact` | Hide thinking blocks and trim long tool I/O to ~30 lines. |
+| `--only <user\|assistant>` | [Keep one speaker](#filter-a-full-export-by-speaker) in each Claude Code transcript. Results follow the assistant's calls. File or stdin only. |
 | `--exclude-tool <name>` | [Omit a tool and its results](#omit-noisy-tools-from-a-full-export) by exact name. Repeat for more tools. Claude Code file or stdin only. |
 | `--no-thinking` | Hide assistant *thinking* blocks only. |
 | `--dark` | Dark theme. Looks great on a screen, less great on paper. |
@@ -313,7 +339,6 @@ Claude Code writes one JSONL per session at `~/.claude/projects/<encoded-cwd>/<s
 - Adapters for **Aider**, **Cursor Compose**, **Gemini CLI**
 - HTML output (for inline web sharing) and a static viewer
 - Syntax highlighting for code blocks (Shiki tokens)
-- Filtering full exports by role
 
 Open an issue if you have an agent that writes JSONL we should support.
 

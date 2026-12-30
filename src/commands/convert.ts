@@ -60,6 +60,11 @@ export const convertCommand = defineCommand({
       type: "boolean",
       description: "Hide thinking blocks and trim long tool I/O.",
     },
+    only: {
+      type: "string",
+      valueHint: "user|assistant",
+      description: "Keep one speaker per transcript. Tool results follow assistant calls. Claude Code file or stdin only.",
+    },
     "exclude-tool": {
       type: "string",
       valueHint: "name",
@@ -115,12 +120,18 @@ export const convertCommand = defineCommand({
     if (inputCount > 1 || Array.isArray(args.stdin) || Array.isArray(args.current)) {
       fail(ExitCode.BadArgs, "Choose stdin, a file or --current as the only input.");
     }
+    const only = args.only;
+    if (Array.isArray(only)) fail(ExitCode.BadArgs, "Pass --only once.");
+    if (only !== undefined && only !== "user" && only !== "assistant") {
+      fail(ExitCode.BadArgs, "Use --only user or --only assistant.");
+    }
     const excludeTools = parseExcludedTools(args["exclude-tool"]);
-    if (excludeTools && (
+    const filter = only ? "--only" : "--exclude-tool";
+    if ((only || excludeTools) && (
       args.current === true || (!filePath && args.stdin !== true) ||
       (args.agent !== undefined && args.agent !== "claude-code")
     )) {
-      fail(ExitCode.BadArgs, "Use --exclude-tool with one explicit Claude Code file or stdin (-).");
+      fail(ExitCode.BadArgs, `Use ${filter} with one explicit Claude Code file or stdin (-).`);
     }
     const forced = args.agent ? getAdapter(args.agent) : null;
     if (forced?.id === "codex-exec") {
@@ -154,12 +165,16 @@ export const convertCommand = defineCommand({
     }
 
     const input = filePath ? resolve(filePath) : new StreamInput(process.stdin);
-    if (typeof input === "string" && !existsSync(input)) {
+    if (only && typeof input === "string") {
+      const source = await stat(input).catch(() => undefined);
+      if (!source?.isFile()) fail(ExitCode.FileNotFound, "Use --only with an existing Claude Code file or stdin (-).");
+    } else if (typeof input === "string" && !existsSync(input)) {
       fail(ExitCode.FileNotFound, interactive ? "Selected session no longer exists." : `File not found: ${display(input)}`);
     }
 
     const adapter = args.agent ? forced : await detectAdapter(input);
     if (!adapter) {
+      if (only) fail(ExitCode.ParseError, "No Claude Code messages recognized for --only. For a known Claude Code log, try --agent claude-code.");
       fail(
         ExitCode.ParseError,
         args.agent
@@ -171,21 +186,26 @@ export const convertCommand = defineCommand({
     const compact = Boolean(args.compact);
     const includeThinking = args.thinking === true && !compact;
 
-    const label = typeof input === "string" ? display(basename(input)) : "stdin";
+    const label = typeof input === "string" ? (only ? "file" : display(basename(input))) : "stdin";
     log.info(`Parsing ${interactive ? "selected session" : label} (${adapter.id})…`);
     const conv = await adapter.load(input, {
       includeSubagents,
       includeThinking,
       redact: doRedact,
       excludeTools,
+      only,
     }).catch((error: unknown) => {
-      if (error instanceof ToolFilterError) fail(ExitCode.ParseError, error.message);
+      if (error instanceof ToolFilterError) fail(ExitCode.ParseError, `Cannot apply ${filter}. ${error.message}`);
+      if (only) fail(ExitCode.ParseError, "Could not read the --only input as Claude Code JSONL.");
       // Filesystem errors can contain the original path, including a masked ID.
       if (interactive) fail(ExitCode.ParseError, "Could not read the selected session.");
       throw error;
     });
     if (conv.importLoss) warnImportLoss(conv.importLoss);
     if (!conv.turns.length) {
+      if (only) {
+        fail(ExitCode.ParseError, `No ${only} content remains. Check --only and any other filters.`);
+      }
       if (conv.toolFilter) {
         fail(ExitCode.ParseError, "All exportable content was excluded by filters. Try without --exclude-tool.");
       }
@@ -217,12 +237,14 @@ export const convertCommand = defineCommand({
     log.info("Rendering PDF…");
     const out = await writeExport(args.output, title, render).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "EEXIST") {
+        if (only) fail(ExitCode.BadArgs, "File already exists. Choose a new output path.");
         fail(ExitCode.BadArgs, `File already exists: ${display(args.output ?? title)}. Choose a new output path.`);
       }
+      if (only) fail(ExitCode.Generic, "Could not write the PDF. Check the destination and permissions.");
       throw error;
     });
     // A generated filename can contain the first message. Keep it off stderr.
-    log.success(args.output ? `Wrote ${display(out)}` : "Wrote PDF.");
+    log.success(args.output && !only ? `Wrote ${display(out)}` : "Wrote PDF.");
     process.stdout.write(`${await savedPath(out)}\n`);
   },
 });

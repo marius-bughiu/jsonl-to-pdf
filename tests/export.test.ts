@@ -126,7 +126,7 @@ function checkContents(pdf: Buffer, roles: string[]) {
     (m) => [m[1], m[2]]));
   assert.equal(refs.length, pages.length);
   assert.equal(destinations.size, roles.length);
-  const heading = /^\d+\. (USER|ASSISTANT|SYSTEM)$/;
+  const heading = /^\d+\. (USER|ASSISTANT|SYSTEM|SUB-AGENTS)$/;
   for (const [i, { lines }] of pages.entries()) {
     const footer = lines.at(-1)!;
     assert.equal(footer.text, `Page ${i + 1} of ${pages.length}`);
@@ -185,16 +185,17 @@ function task(id: string, description: string) {
   return { type: "tool_use", name: "Task", id, input: { description, prompt: id } };
 }
 
-async function child(parent: string, id: string, description: string, content: unknown, aiTitle = "Same title") {
+async function childTranscript(parent: string, id: string, description: string, ...lines: string[]) {
   const dir = join(parent, "subagents");
   await mkdir(dir, { recursive: true });
   const path = join(dir, id);
   await writeFile(path + ".meta.json", JSON.stringify({ description }));
-  await writeFile(path + ".jsonl", [
-    JSON.stringify({ type: "ai-title", aiTitle }),
-    message("assistant", content),
-  ].join("\n"));
+  await writeFile(path + ".jsonl", lines.join("\n"));
   return path;
+}
+
+function child(parent: string, id: string, description: string, content: unknown, aiTitle = "Same title") {
+  return childTranscript(parent, id, description, JSON.stringify({ type: "ai-title", aiTitle }), message("assistant", content));
 }
 
 const root = { type: "text", text: "ROOT" };
@@ -1223,7 +1224,7 @@ test("help and version never start discovery or conversion", async (t) => {
     assert.match(reviewHelp, /--only.*assistant.*user.*after --turns/i);
     assert.match(reviewHelp, /--toc.*table of contents.*page numbers/);
     const convertHelp = (await convert("convert", option)).stdout.toString();
-    assert.doesNotMatch(convertHelp, /--only/);
+    assert.match(convertHelp, /--only.*user.*assistant.*Claude Code.*stdin/i);
     assert.match(convertHelp, /--toc.*table of contents.*page numbers/);
     assert.match(convertHelp, /--output/);
     assert.match((await convert("list", option)).stdout.toString(), /--titles/);
@@ -1578,7 +1579,7 @@ test("codex-exec requires an explicit source before discovery and stays out of a
   assert.match((await convert("convert", "--help")).stdout.toString(), /--agent.*codex-exec/);
   const source = capture(execMessage("a", "MARK"));
   await writeFile(join(dir, execFileName), source);
-  await assert.rejects(convert("convert", execFileName, execFlag, "--only=assistant"), unknownOption("convert"));
+  await assert.rejects(convert("convert", execFileName, execFlag, "--only=assistant"), safeFailure(2));
   for (const args of [
     [execFlag], [execFlag, "--current"], [execFlag, "--agent", "claude-code"],
     ["--agent", "claude-code", execFlag, "--current"], [execFlag, execFlag, execFileName],
@@ -1814,7 +1815,6 @@ test("review --only rejects bad options and empty or unreliable selections befor
   await reject(4, /Cannot select --turns/, file, "--only=user", "--turns=1..1", "-o", keep);
   await writeFile(join(dir, file), pair + "\n" + message("assistant", [{ type: "unknown" }]));
   await reject(4, /Cannot select --turns/, file, "--only=user", "--turns=1..1", "-o", "partial.pdf");
-  await assert.rejects(convert(file, "--only=user"), unknownOption("convert"));
   await assert.rejects(convert("list", "--only=user"), unknownOption("list"));
   assert.deepEqual((await readdir(dir)).sort(), before);
   assert.equal(await readFile(join(dir, keep), "utf8"), "original");
@@ -2201,3 +2201,272 @@ for (const key of ["sessionId", "agentId"]) {
     }
   });
 }
+
+test("convert --only separates mixed messages, numbers calls and leaves source metadata out", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const a = "ghp_" + "A".repeat(26);
+  const b = "ghp_" + "B".repeat(26);
+  const source = [
+    '{"type":"ai-title","aiTitle":"TITLEMARK"}',
+    JSON.stringify({ type: "user", sessionId: "synthetic", cwd: "/CWDMARK", gitBranch: "BRANCHMARK",
+      timestamp: "2040-01-02T03:04:05Z", message: { role: "user", content: "PROMPT" } }),
+    '{"type":"system","message":{"role":"user","content":"SYSTEMMARK"}}',
+    '{"type":"user","isMeta":true,"message":{"role":"user","content":"METAMARK"}}',
+    '{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"SUMMARYMARK"}}',
+    '{"type":"permission-mode","permissionMode":"MODMARK"}',
+    message("assistant", [root, { type: "thinking", thinking: "THOUGHT" }, tall,
+      tool(a, "Read", "FIRST"), tool(b, "Read", "SECOND"), tool("c", "Bash", "DROP")]),
+    message("user", [
+      { type: "text", text: "FOLLOWUP " + a },
+      { type: "tool_result", tool_use_id: b, content: [{ type: "text", text: "QUOTED " + b }] },
+      wide, result("c", "DROPRESULT"), result(a, "ERROR", true), { type: "text", text: "ENDPROMPT" },
+    ]),
+    message("user", [result(a, "OUTPUT\n" + "row\n".repeat(31) + "TAIL")]),
+    message("assistant", "DONE"),
+  ].join("\n");
+  await writeFile(join(dir, execFileName), source);
+  for (const role of ["user", "assistant"]) {
+    const flags = ["--toc", "--redact", "--exclude-tool=Bash"];
+    const { stdout, stderr } = await convert("convert", execFileName, "--only", role, ...flags);
+    const path = stdout.toString().trim();
+    const pdf = await readFile(path);
+    const text = pageText(pdf);
+    const title = role === "user" ? "User only" : "Assistant only";
+    assert.equal(basename(path), title.replace(" ", "_") + ".pdf");
+    assert.equal(property(pdf, "Title"), title);
+    assert.equal(property(pdf, "CreationDate"), "D:19700101000000Z");
+    assert.doesNotMatch(text + pdf.toString("latin1") + stderr, /MARK|ghp_|DROP/);
+    assert.match(text, /Tool filter removed 1 call and 1 result/);
+    assert.ok(pageLayout(pdf)[0].lines.some((line) => line.text.includes(title) && line.text.includes("Tool filter")));
+    const body = checkContents(pdf, Array(role === "user" ? 2 : 4).fill(role.toUpperCase()));
+    const images = body.flatMap((page) => page.images);
+    assert.equal(images.length, 1);
+    assert.equal(images[0].width > images[0].height, role === "user");
+    if (role === "user") {
+      assert.match(text, /1\. USERPROMPT2\. USERFOLLOWUP \[redacted:github-token\]ENDPROMPT/);
+      assert.doesNotMatch(text, /ROOT|THOUGHT|Tool:|QUOTED|ERROR|OUTPUT|DONE|ASSISTANT|SYSTEM/);
+    } else {
+      assert.match(text, /ROOT.*THOUGHT.*Read.*#1.*FIRST.*Read.*#2.*SECOND/);
+      assert.match(text, /2\. ASSISTANTResult.*#2.*QUOTED \[redacted:github-token\].*Result \(error\).*#1.*ERROR/);
+      assert.match(text, /3\. ASSISTANTResult.*#1.*OUTPUT.*TAIL.*4\. ASSISTANTDONE/);
+      assert.doesNotMatch(text, /PROMPT|FOLLOWUP|USER|SYSTEM/);
+    }
+    const pipe = convert("-", "--only=" + role, ...flags, "-o", "-");
+    pipe.child.stdin!.end(source.replaceAll("MARK", "OTHER").replaceAll(role === "user" ? "QUOTED" : "PROMPT", "CHANGED"));
+    assert.ok(pdf.equals((await pipe).stdout));
+  }
+  const compact = convert("--only=assistant", "--agent=claude-code", "--stdin", "--compact", "-o", "-");
+  compact.child.stdin!.end(source);
+  const text = pageText((await compact).stdout);
+  assert.match(text, /DROPRESULT.*ERROR.*OUTPUT.*truncated, --compact.*DONE/);
+  assert.doesNotMatch(text, /THOUGHT|TAIL|PROMPT/);
+});
+
+test("convert --only keeps roles local through nested launchers, even without the parent speaker", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const tree = join(dir, "tree");
+  await writeFile(tree + ".jsonl", [
+    message("user", "QUESTION"), message("assistant", [root, task("a", "TRIP")]),
+    message("user", [result("a", "PARENTRESULT")]),
+  ].join("\n"));
+  const trip = await child(tree, "trip", "TRIP", "");
+  await writeFile(trip + ".jsonl", [
+    '{"type":"user","isSidechain":true,"agentId":"child","message":{"role":"user","content":"REQUEST"}}',
+    message("assistant", [tool("a", "Read"), { ...task("b", "MAP"), name: "Agent" }]),
+    message("user", [result("a", "CHILDRESULT"), { type: "text", text: "MORE" }]),
+  ].join("\n"));
+  const map = await child(trip, "map", "MAP", "");
+  await writeFile(map + ".jsonl", [message("user", "DETAIL"), message("assistant", "ANSWER")].join("\n"));
+  for (const mode of ["inline", "appendix"]) {
+    const args = ["tree.jsonl", "--subagents-mode=" + mode, "--toc", "-o", "-"];
+    const user = (await convert(...args, "--only=user")).stdout;
+    checkContents(user, ["USER", "SUB-AGENTS"]);
+    assert.match(pageText(user), /QUESTION.*USERREQUEST.*USERDETAIL.*USERMORE/);
+    assert.doesNotMatch(pageText(user), /ASSISTANT|ROOT|TRIP|MAP|ANSWER|RESULT|Tool:|SYSTEM/);
+    const assistant = (await convert(...args, "--only=assistant")).stdout;
+    checkContents(assistant, ["ASSISTANT", "ASSISTANT"]);
+    const text = pageText(assistant);
+    assert.match(text, /ROOT.*Tool: Task.*Tool: Read.*Tool: Agent.*ANSWER.*CHILDRESULT/);
+    assert.match(text, /PARENTRESULT/);
+    assert.doesNotMatch(text, /USER|QUESTION|REQUEST|MORE|DETAIL|SYSTEM/);
+    assert.equal(text.includes("Appendix — Sub-agents"), mode === "appendix");
+    for (const role of ["user", "assistant"]) {
+      const filtered = (await convert(...args, "--only=" + role, "--exclude-tool=Agent")).stdout;
+      assert.doesNotMatch(pageText(filtered), /ANSWER|DETAIL|MAP/);
+      assert.match(pageText(filtered), role === "user" ? /REQUEST.*MORE/ : /CHILDRESULT/);
+      const trimmed = (await convert(...args, "--only=" + role, "--exclude-tool=Task")).stdout;
+      checkContents(trimmed, [role.toUpperCase()]);
+      assert.doesNotMatch(pageText(trimmed), /REQUEST|MORE|DETAIL|ANSWER|RESULT|SUB-AGENTS|Appendix/);
+    }
+  }
+});
+
+for (const role of ["user", "assistant"]) {
+  for (const mode of ["inline", "appendix"]) {
+    test(`convert --only ${role} matches source lines to visible sub-agent headings (${mode})`, async (t) => {
+      const { dir, convert } = await fixture(t);
+      const tree = join(dir, "SOURCEMARK");
+      const launch = (description: string) => ({
+        type: "tool_use", name: "Task", id: description + "IDMARK", input: { description },
+      });
+      await writeFile(tree + ".jsonl", message("assistant", [launch("Soil"), launch("Beds")]));
+      // Soil disappears for user, while the first child of Beds disappears for assistant.
+      await child(tree, "aMARK", "Soil", "REPLYSOIL", "TITLEMARK");
+      const beds = await childTranscript(tree, "bMARK", "Beds",
+        '{"type":"ai-title","aiTitle":"TITLEMARK"}',
+        '{"type":"user","isSidechain":true,"agentId":"IDMARK","message":{"role":"user","content":"PROMPTBEDS"}}',
+        message("assistant", [{ type: "text", text: "REPLYBEDS" }, launch("Depth"), launch("Seeds")]),
+        '{"type":"user","text":"BROKENMARK"',
+      );
+      await childTranscript(beds, "aMARK", "Depth", message("user", "PROMPTDEPTH"));
+      await childTranscript(beds, "bMARK", "Seeds",
+        message("user", [{ type: "text", text: "PROMPTSEEDS" }, { type: "UNKNOWNMARK" }]),
+        message("assistant", "REPLYSEEDS"),
+      );
+      await childTranscript(tree, "cMARK", "UNASSIGNEDMARK", message("user", "PROMPTPATH"), message("assistant", "REPLYPATH"));
+
+      const { stdout, stderr } = await convert(execFileName, "--only", role, "--subagents-mode", mode, "--toc", "-o", "-");
+      const lines = pageLines(stdout);
+      const text = lines.join("");
+      const user = role === "user";
+      const nested = user ? "1.2" : "2.1";
+      const parent = user ? "1" : "2";
+      assert.match(text, /Incomplete import/);
+      assert.equal(property(stdout, "Title"), user ? "User only" : "Assistant only");
+      assert.doesNotMatch(text + stdout.toString("latin1") + stderr, /MARK/);
+      assert.doesNotMatch(text + stderr, user ? /REPLY|ASSISTANT|Tool:/ : /PROMPT|USER/);
+      assert.equal(text.includes(`Sub-agent ${parent} (see appendix)`), mode === "appendix");
+      const labels = lines.filter((s) => /^(Sub-agent \d|PROMPT|REPLY)/.test(s) && !s.includes("see appendix"))
+        .map((s) => s.split(" · ")[0]);
+      assert.deepEqual(labels, user ? [
+        "Sub-agent 1", "PROMPTBEDS", "Sub-agent 1.1", "PROMPTDEPTH", "Sub-agent 1.2", "PROMPTSEEDS",
+        "Sub-agent 2", "PROMPTPATH",
+      ] : [
+        "Sub-agent 1", "REPLYSOIL", "Sub-agent 2", "REPLYBEDS", "Sub-agent 2.1", "REPLYSEEDS",
+        "Sub-agent 3", "REPLYPATH",
+      ]);
+      assert.ok(stderr.toString().includes("1 malformed line and 1 unsupported block " +
+        `(sub-agent ${nested} source line 1, sub-agent ${parent} source line 4)`), stderr.toString());
+    });
+  }
+}
+
+test("convert --only warns about hidden sub-agent sources without assigning PDF numbers", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const tree = join(dir, "first");
+  await child(tree, "aMARK", "QUIETMARK", "REPLYMARK");
+  await childTranscript(tree, "bMARK", "HIDDENMARK", message("assistant", "REPLYMARK"), "{BROKENMARK");
+  await childTranscript(tree, "cMARK", "EMPTYMARK", "{BROKENMARK");
+  await childTranscript(tree, "dMARK", "EMPTYMARK", "{BROKENMARK");
+  const { stdout, stderr } = await convert("first.jsonl", "--only=user", "-o", "-");
+  assert.match(stderr.toString(), /3 malformed lines \(e\.g\. hidden sub-agent source line 2, hidden sub-agent source line 1\)/);
+  assert.match(pageText(stdout), /Incomplete import.*USERfirst/);
+  assert.doesNotMatch(pageText(stdout) + stderr, /MARK|Sub-agent \d|SUB-AGENTS|ASSISTANT/);
+});
+
+test("convert --only rejects bad options before discovery or output", async (t) => {
+  const { dir, convert } = await fixture(t);
+  for (const args of [
+    ["--only=user"], ["--only=assistant", "--current"], ["--current", "--only=user", "first.jsonl"],
+    ["first.jsonl", "--only"], ["first.jsonl", "--only="], ["first.jsonl", "--no-only"],
+    ["first.jsonl", "--only=user", "--only", "assistant"], ["first.jsonl", "--only=user", "--only=user"],
+    ["first.jsonl", "--only=user", "--turns=1..1"], ["first.jsonl", "--only=user", "--agent=other"],
+    ["-", "--only=assistant", execFlag], ["first.jsonl", "--only=user", "--subagents-mode=bad"],
+    ...["system", "USER", "user,assistant", " user", "false", "user=assistant"].map((r) => ["first.jsonl", "--only", r]),
+  ]) {
+    const result = await terminal(dir, [], ["convert", ...args, "-o", "new.pdf"], 2);
+    assert.equal(result.reads, 0);
+    assert.deepEqual(result.prompts, []);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /--only|--help|only input|--subagents-mode/);
+  }
+  await assert.rejects(convert("MISSINGMARK.jsonl", "--only=user"), safeFailure(3));
+  assert.deepEqual((await readdir(dir)).sort(), ["first.jsonl", "second.jsonl", "terminal.json"]);
+});
+
+test("convert --only fails closed on ambiguous tools, unsupported input and empty selections", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const file = join(dir, execFileName);
+  const call = message("assistant", [tool("x", "Read")]);
+  const answer = message("user", [result("x", "MARK")]);
+  const dialogue = [message("user", "PROMPTMARK"), message("assistant", "REPLYMARK")].join("\n");
+  await writeFile(join(dir, "old.pdf"), "original");
+  async function reject(source: string, role: string, output: string, ...args: string[]) {
+    await writeFile(file, source);
+    await assert.rejects(convert(execFileName, "--only", role, "--redact", "-o", output, ...args),
+      (error: Error & { code: number; stdout: Buffer; stderr: Buffer }) => {
+        assert.equal(error.code, 4);
+        assert.equal(error.stdout.length, 0);
+        assert.match(error.stderr.toString(), /--only/);
+        assert.doesNotMatch(error.stderr.toString(), /MARK|Rendering/);
+        return true;
+      });
+  }
+  for (const [i, bad] of [
+    answer, call + "\n" + answer + "\n" + call, message("assistant", [tool(" ", "Read")]),
+    message("assistant", [{ type: "tool_use", name: "Read" }]),
+    message("user", [{ type: "tool_result", content: "MARK" }]),
+    call + "\n" + answer.replace("synthetic", "other"),
+    [call, answer.replace("{", '{"agentId":"a",'), answer.replace("{", '{"agentId":"b",')].join("\n"),
+  ].entries()) {
+    await reject(dialogue + "\n" + bad, i % 2 ? "user" : "assistant", i % 2 ? "new.pdf" : "-");
+  }
+  await reject(capture(execMessage("m", "MARK")), "assistant", "-");
+  await reject(message("assistant", [{ type: "thinking", thinking: "MARK" }]), "assistant", "-", "--compact");
+  await reject(call + "\n" + answer, "user", "new.pdf");
+  await reject(call + "\n" + answer, "assistant", "old.pdf", "--exclude-tool=Read");
+  const path = await child(join(dir, "SOURCEMARK"), "loose", "", "");
+  await writeFile(path + ".jsonl", answer);
+  await reject(dialogue + "\n" + call, "user", "new.pdf");
+  await reject(dialogue + "\n" + call, "assistant", "-", "--exclude-tool=Task");
+  const skipped = await convert(execFileName, "--only=assistant", "--no-subagents", "-o", "-");
+  assert.match(pageText(skipped.stdout), /REPLYMARK.*Tool: Read/);
+  assert.equal(await readFile(join(dir, "old.pdf"), "utf8"), "original");
+  assert.deepEqual((await readdir(dir)).sort(), ["SOURCEMARK", execFileName, "first.jsonl", "old.pdf", "second.jsonl"]);
+});
+
+test("convert --only keeps child roles independent of flags and rejects ambiguous launchers", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const parent = join(dir, "host");
+  const sub = await child(parent, "PRIVATE", "Match", "");
+  const input = message("user", "Request");
+  const reply = message("assistant", "Answer");
+  const launch = message("assistant", [task("a", "Match")]);
+  await writeFile(parent + ".jsonl", launch);
+  for (const flags of ["", '"isSidechain":true,"agentId":"PRIVATE",']) {
+    await writeFile(sub + ".jsonl", [input, reply].map((line) => line.replace("{", "{" + flags)).join("\n"));
+    const user = (await convert("host.jsonl", "--only=user", "--toc", "-o", "-")).stdout;
+    checkContents(user, ["SUB-AGENTS"]);
+    assert.match(pageText(user), /Sub-agent 1.*parent agent.*USERRequest/);
+    assert.doesNotMatch(pageText(user), /PRIVATE|Answer|Match|ASSISTANT/);
+    const assistant = (await convert("host.jsonl", "--only=assistant", "-o", "-")).stdout;
+    assert.match(pageText(assistant), /Sub-agent 1.*ASSISTANTAnswer/);
+    assert.doesNotMatch(pageText(assistant), /PRIVATE|Request|USER/);
+  }
+  await writeFile(parent + ".jsonl", capture(execMessage("m", "Foreign")));
+  await assert.rejects(convert("host.jsonl", "--agent=claude-code", "--only=user", "-o", "-"),
+    { code: 4, stdout: Buffer.alloc(0) });
+  await writeFile(parent + ".jsonl", launch + "\n" + message("assistant", [task("b", "Match")]));
+  await assert.rejects(convert("host.jsonl", "--only=user", "-o", "-"), /--no-subagents/);
+  await writeFile(parent + ".jsonl", launch);
+  await child(parent, "other", "Match", "Answer");
+  await assert.rejects(convert("host.jsonl", "--only=assistant", "-o", "-"), /--no-subagents/);
+});
+
+test("convert --only resolves late calls without moving results or accepting conflicting roles", async (t) => {
+  const { convert } = await fixture(t);
+  const pipe = convert("--stdin", "--only=assistant", "--no-thinking", "--toc", "-o", "-");
+  pipe.child.stdin!.end([
+    message("user", [result("x", "BEFORE"), { type: "text", text: "QUESTION" }]),
+    message("assistant", [tool("x", "Read"), { type: "thinking", thinking: "HIDDEN" }, result("x", "AFTER")]),
+    "{bad",
+  ].join("\n"));
+  const { stdout } = await pipe;
+  checkContents(stdout, ["ASSISTANT", "ASSISTANT"]);
+  assert.match(pageText(stdout), /Assistant only.*Incomplete import.*Result · #1BEFORE.*Tool: Read · #1Result · #1AFTER/);
+  assert.doesNotMatch(pageText(stdout), /HIDDEN|QUESTION/);
+
+  const conflict = convert("-", "--only=user", "-o", "-");
+  conflict.child.stdin!.end(message("user", "OK") + '\n{"type":"user","message":{"role":"assistant","content":"OTHER"}}');
+  await assert.rejects(conflict, { code: 4, stdout: Buffer.alloc(0) });
+});
