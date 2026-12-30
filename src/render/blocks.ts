@@ -6,6 +6,7 @@ import {
   flowCode,
   flowProse,
   hrule,
+  layoutText,
   lineHeight,
   spacer,
   type Box,
@@ -25,7 +26,8 @@ export interface RenderOptions {
 const COMPACT_TOOL_LINES = 30;
 
 function rolePill(
-  doc: Doc, theme: Theme, role: Turn["role"], indent: number, firstLine: number, contents?: Contents,
+  doc: Doc, theme: Theme, role: Turn["role"], indent: number,
+  timeHeight: number, firstHeight: number, contents?: Contents,
 ): number {
   const palette = theme.palette;
   const label = role.toUpperCase() as Uppercase<Turn["role"]>;
@@ -37,7 +39,10 @@ function rolePill(
         : palette.systemFg;
   doc.font(fonts.bodyBold).fontSize(theme.fontSize.small).fillColor(fg);
   const h = doc.currentLineHeight() + 6;
-  ensureSpace(doc, theme, h + 4 + firstLine);
+  const heading = h + 4 + timeHeight;
+  const needed = heading + firstHeight;
+  // If the leading whitespace cannot fit on a fresh page, keep just the heading and time together.
+  ensureSpace(doc, theme, needed <= theme.page.height - theme.page.margin * 2 ? needed : heading);
   // Only now do we know which page will contain the heading.
   const text = contents ? contents.record(label) : label;
   const w = doc.widthOfString(text) + 12;
@@ -235,45 +240,51 @@ export function renderBlocks(
   const padded = { ...plain, paddingX: 10, paddingY: 8 };
   const label = { ...padded, paddingY: 4 };
   const labelStyle: TextStyle = { ...styles.code, font: "bodyBold", size: theme.fontSize.small };
-  const codeHeight = padded.paddingY * 2 + lineHeight(styles.code);
-  const taggedHeight = label.paddingY * 2 + lineHeight(labelStyle) + codeHeight;
-  if (role) {
-    // A message can start with code. Keep its heading and tag with the first line.
-    const first = blocks[0];
-    let needed = lineHeight(styles.body);
-    if (first?.kind === "code") {
-      needed = first.lang ? taggedHeight : codeHeight;
-      if (timestamp) needed += lineHeight(styles.bodyMuted);
-    }
-    startY = rolePill(doc, theme, role, indent, needed, contents);
-    if (timestamp) {
-      flowProse(doc, theme, plain, { ...styles.bodyMuted, font: "bodyItalic" }, formatTs(timestamp));
+
+  // A fence can leave a whitespace-only paragraph before it. Delay the heading
+  // and its destination until the first visible line's position is known.
+  const leading: ReturnType<typeof layoutText>[] = [];
+  let pendingRole = role;
+  function startTurn(firstHeight: number): void {
+    if (!pendingRole) return;
+    const time = timestamp
+      ? layoutText(doc, theme, plain, { ...styles.bodyMuted, font: "bodyItalic" }, formatTs(timestamp))
+      : undefined;
+    const gaps = leading.reduce((sum, block) => sum + block.height + theme.spacing.paragraph, 0);
+    startY = rolePill(doc, theme, pendingRole, indent, time?.height ?? 0, gaps + firstHeight, contents);
+    pendingRole = undefined;
+    time?.draw();
+    for (const block of leading) {
+      block.draw();
+      spacer(doc, theme, theme.spacing.paragraph);
     }
   }
 
   let inUnassignedGroup = false;
   for (const [i, block] of blocks.entries()) {
+    if (block.kind === "reasoning" && !opts.includeThinking) continue;
+    if (block.kind === "subagent" && opts.subagentMode === "none") continue;
+    if (block.kind === "text" || block.kind === "reasoning" || block.kind === "code") {
+      const tag = block.kind === "code" && block.lang ? layoutText(doc, theme, label, labelStyle, block.lang) : undefined;
+      const box = block.kind === "text" ? plain : padded;
+      const style = block.kind === "text" ? styles.body : styles[block.kind];
+      const text = layoutText(doc, theme, box, style, block.text, block.kind === "code" ? "code" : "prose");
+      if (pendingRole && !tag && text.firstVisibleHeight === undefined) {
+        leading.push(text);
+        continue;
+      }
+      startTurn((tag?.height ?? 0) + (text.firstVisibleHeight ?? text.height));
+      if (tag) {
+        ensureSpace(doc, theme, tag.height + padded.paddingY * 2 + lineHeight(styles.code), finishGuide);
+        tag.draw();
+      }
+      text.draw();
+      spacer(doc, theme, theme.spacing.paragraph);
+      continue;
+    }
+
+    startTurn(lineHeight(styles.body));
     switch (block.kind) {
-      case "text": {
-        flowProse(doc, theme, plain, styles.body, block.text);
-        spacer(doc, theme, theme.spacing.paragraph);
-        break;
-      }
-      case "reasoning": {
-        if (!opts.includeThinking) break;
-        flowProse(doc, theme, padded, styles.reasoning, block.text);
-        spacer(doc, theme, theme.spacing.paragraph);
-        break;
-      }
-      case "code": {
-        if (block.lang) {
-          ensureSpace(doc, theme, taggedHeight, finishGuide);
-          flowProse(doc, theme, label, labelStyle, block.lang);
-        }
-        flowCode(doc, theme, padded, styles.code, block.text);
-        spacer(doc, theme, theme.spacing.paragraph);
-        break;
-      }
       case "toolCall": {
         const number = block.callNumber ? ` · #${block.callNumber}` : "";
         flowProse(doc, theme, plain, styles.toolHeader, `Tool: ${block.name}${number}`);
@@ -350,7 +361,6 @@ export function renderBlocks(
         break;
       }
       case "subagent": {
-        if (opts.subagentMode === "none") break;
         if (block.unassigned) {
           const reference = opts.subagentMode === "appendix";
           if (!inUnassignedGroup) {
@@ -395,6 +405,7 @@ export function renderBlocks(
       }
     }
   }
+  startTurn(0);
   finishGuide();
 }
 

@@ -185,6 +185,27 @@ function drawLines(
   }
 }
 
+/** Measure with the same wrapped lines that will be drawn after a page decision. */
+export function layoutText(
+  doc: Doc,
+  theme: Theme,
+  box: Box,
+  style: TextStyle,
+  text: string,
+  mode: "prose" | "code" | "toolResult" = "prose",
+) {
+  const innerWidth = box.width - box.paddingX * 2 - (style.textIndent ?? 0) - (style.leftRuleWidth ?? 0);
+  doc.font(fonts[style.font]).fontSize(style.size);
+  const lines = wrap(doc, text, innerWidth, mode);
+  const height = (count: number) => count ? box.paddingY * 2 + count * lineHeight(style) : 0;
+  const first = lines.findIndex((line) => /\S/.test(line));
+  return {
+    height: height(lines.length),
+    firstVisibleHeight: first < 0 ? undefined : height(first + 1),
+    draw: () => drawLines(doc, theme, box, style, lines),
+  };
+}
+
 export function flowProse(
   doc: Doc,
   theme: Theme,
@@ -192,10 +213,7 @@ export function flowProse(
   style: TextStyle,
   text: string,
 ): void {
-  const innerWidth = box.width - box.paddingX * 2 - (style.textIndent ?? 0) - (style.leftRuleWidth ?? 0);
-  setFont(doc, style);
-  const lines = wrap(doc, text, innerWidth, "prose");
-  drawLines(doc, theme, box, style, lines);
+  layoutText(doc, theme, box, style, text).draw();
 }
 
 export function flowCode(
@@ -206,10 +224,7 @@ export function flowCode(
   text: string,
   mode: "code" | "toolResult" = "code",
 ): void {
-  const innerWidth = box.width - box.paddingX * 2 - (style.textIndent ?? 0) - (style.leftRuleWidth ?? 0);
-  setFont(doc, style);
-  const lines = wrap(doc, text, innerWidth, mode);
-  drawLines(doc, theme, box, style, lines);
+  layoutText(doc, theme, box, style, text, mode).draw();
 }
 
 /** Let the next content decide whether to start a page. */
