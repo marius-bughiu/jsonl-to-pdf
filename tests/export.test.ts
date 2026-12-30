@@ -185,16 +185,17 @@ function task(id: string, description: string) {
   return { type: "tool_use", name: "Task", id, input: { description, prompt: id } };
 }
 
-async function child(parent: string, id: string, description: string, content: unknown, aiTitle = "Same title") {
+async function childTranscript(parent: string, id: string, description: string, ...lines: string[]) {
   const dir = join(parent, "subagents");
   await mkdir(dir, { recursive: true });
   const path = join(dir, id);
   await writeFile(path + ".meta.json", JSON.stringify({ description }));
-  await writeFile(path + ".jsonl", [
-    JSON.stringify({ type: "ai-title", aiTitle }),
-    message("assistant", content),
-  ].join("\n"));
+  await writeFile(path + ".jsonl", lines.join("\n"));
   return path;
+}
+
+function child(parent: string, id: string, description: string, content: unknown, aiTitle = "Same title") {
+  return childTranscript(parent, id, description, JSON.stringify({ type: "ai-title", aiTitle }), message("assistant", content));
 }
 
 const root = { type: "text", text: "ROOT" };
@@ -2298,6 +2299,69 @@ test("convert --only keeps roles local through nested launchers, even without th
       assert.doesNotMatch(pageText(trimmed), /REQUEST|MORE|DETAIL|ANSWER|RESULT|SUB-AGENTS|Appendix/);
     }
   }
+});
+
+for (const role of ["user", "assistant"]) {
+  for (const mode of ["inline", "appendix"]) {
+    test(`convert --only ${role} matches source lines to visible sub-agent headings (${mode})`, async (t) => {
+      const { dir, convert } = await fixture(t);
+      const tree = join(dir, "SOURCEMARK");
+      const launch = (description: string) => ({
+        type: "tool_use", name: "Task", id: description + "IDMARK", input: { description },
+      });
+      await writeFile(tree + ".jsonl", message("assistant", [launch("Soil"), launch("Beds")]));
+      // Soil disappears for user, while the first child of Beds disappears for assistant.
+      await child(tree, "aMARK", "Soil", "REPLYSOIL", "TITLEMARK");
+      const beds = await childTranscript(tree, "bMARK", "Beds",
+        '{"type":"ai-title","aiTitle":"TITLEMARK"}',
+        '{"type":"user","isSidechain":true,"agentId":"IDMARK","message":{"role":"user","content":"PROMPTBEDS"}}',
+        message("assistant", [{ type: "text", text: "REPLYBEDS" }, launch("Depth"), launch("Seeds")]),
+        '{"type":"user","text":"BROKENMARK"',
+      );
+      await childTranscript(beds, "aMARK", "Depth", message("user", "PROMPTDEPTH"));
+      await childTranscript(beds, "bMARK", "Seeds",
+        message("user", [{ type: "text", text: "PROMPTSEEDS" }, { type: "UNKNOWNMARK" }]),
+        message("assistant", "REPLYSEEDS"),
+      );
+      await childTranscript(tree, "cMARK", "UNASSIGNEDMARK", message("user", "PROMPTPATH"), message("assistant", "REPLYPATH"));
+
+      const { stdout, stderr } = await convert(execFileName, "--only", role, "--subagents-mode", mode, "--toc", "-o", "-");
+      const lines = pageLines(stdout);
+      const text = lines.join("");
+      const user = role === "user";
+      const nested = user ? "1.2" : "2.1";
+      const parent = user ? "1" : "2";
+      assert.match(text, /Incomplete import/);
+      assert.equal(property(stdout, "Title"), user ? "User only" : "Assistant only");
+      assert.doesNotMatch(text + stdout.toString("latin1") + stderr, /MARK/);
+      assert.doesNotMatch(text + stderr, user ? /REPLY|ASSISTANT|Tool:/ : /PROMPT|USER/);
+      assert.equal(text.includes(`Sub-agent ${parent} (see appendix)`), mode === "appendix");
+      const labels = lines.filter((s) => /^(Sub-agent \d|PROMPT|REPLY)/.test(s) && !s.includes("see appendix"))
+        .map((s) => s.split(" · ")[0]);
+      assert.deepEqual(labels, user ? [
+        "Sub-agent 1", "PROMPTBEDS", "Sub-agent 1.1", "PROMPTDEPTH", "Sub-agent 1.2", "PROMPTSEEDS",
+        "Sub-agent 2", "PROMPTPATH",
+      ] : [
+        "Sub-agent 1", "REPLYSOIL", "Sub-agent 2", "REPLYBEDS", "Sub-agent 2.1", "REPLYSEEDS",
+        "Sub-agent 3", "REPLYPATH",
+      ]);
+      assert.ok(stderr.toString().includes("1 malformed line and 1 unsupported block " +
+        `(sub-agent ${nested} source line 1, sub-agent ${parent} source line 4)`), stderr.toString());
+    });
+  }
+}
+
+test("convert --only warns about hidden sub-agent sources without assigning PDF numbers", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const tree = join(dir, "first");
+  await child(tree, "aMARK", "QUIETMARK", "REPLYMARK");
+  await childTranscript(tree, "bMARK", "HIDDENMARK", message("assistant", "REPLYMARK"), "{BROKENMARK");
+  await childTranscript(tree, "cMARK", "EMPTYMARK", "{BROKENMARK");
+  await childTranscript(tree, "dMARK", "EMPTYMARK", "{BROKENMARK");
+  const { stdout, stderr } = await convert("first.jsonl", "--only=user", "-o", "-");
+  assert.match(stderr.toString(), /3 malformed lines \(e\.g\. hidden sub-agent source line 2, hidden sub-agent source line 1\)/);
+  assert.match(pageText(stdout), /Incomplete import.*USERfirst/);
+  assert.doesNotMatch(pageText(stdout) + stderr, /MARK|Sub-agent \d|SUB-AGENTS|ASSISTANT/);
 });
 
 test("convert --only rejects bad options before discovery or output", async (t) => {

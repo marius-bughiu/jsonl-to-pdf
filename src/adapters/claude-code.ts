@@ -73,7 +73,12 @@ export const claudeCodeAdapter: Adapter = {
     if (opts.only || opts.excludeTools?.size) state.tools = new Map();
     const conv = await loadClaudeCode(input, opts, state);
     if (state.tools) filterTurns(conv, opts, state.tools);
-    return { ...conv, importLoss: state.loss, filteredThinking: state.filteredThinking };
+    // Hidden files can share a line number. Keep the totals but show that example once.
+    const importLoss = state.loss && {
+      ...state.loss,
+      locations: [...new Set(state.loss.locations.map(formatLocation))],
+    };
+    return { ...conv, importLoss, filteredThinking: state.filteredThinking };
   },
 };
 
@@ -83,9 +88,22 @@ type OriginalTools = Map<Block, ToolScope & { id?: string; name?: string; child?
 
 interface LoadState {
   files: number;
-  loss?: ImportLoss;
+  loss?: Omit<ImportLoss, "locations"> & { locations: LossLocation[] };
   filteredThinking?: boolean;
   tools?: OriginalTools;
+}
+
+interface LossLocation {
+  source: { index: number; filtered?: NormalizedConversation };
+  line: number;
+}
+
+// Only filterTurns knows which children have headings and what their numbers are.
+function formatLocation({ source, line }: LossLocation): string {
+  if (!source.index) return `line ${line}`;
+  if (!source.filtered) return `sub-agent ${source.index} line ${line}`;
+  const label = source.filtered.id ? `sub-agent ${source.filtered.id}` : "hidden sub-agent";
+  return `${label} source line ${line}`;
 }
 
 export class ToolFilterError extends Error {}
@@ -191,13 +209,12 @@ async function loadClaudeCode(
   state: LoadState,
 ): Promise<NormalizedConversation> {
   // Count each file once as it's read, independent of how its turns are rendered.
-  const fileIndex = state.files++;
+  const source: LossLocation["source"] = { index: state.files++ };
   function skipped(kind: "malformedLines" | "unsupportedBlocks", line: number) {
     const loss = (state.loss ??= { malformedLines: 0, unsupportedBlocks: 0, locations: [] });
     loss[kind]++;
-    if (loss.locations.length < 5) {
-      const location = fileIndex ? `sub-agent ${fileIndex} line ${line}` : `line ${line}`;
-      if (!loss.locations.includes(location)) loss.locations.push(location);
+    if (loss.locations.length < 5 && !loss.locations.some((loc) => loc.source === source && loc.line === line)) {
+      loss.locations.push({ source, line });
     }
   }
 
@@ -495,12 +512,15 @@ async function loadClaudeCode(
   }
 
   if (opts.only) {
-    if (fileIndex === 0 && !sawMessage) {
+    if (source.index === 0 && !sawMessage) {
       throw new ToolFilterError("Expected a Claude Code file or stream with user or assistant messages.");
     }
     // Never derive a filtered title, filename or PDF properties from the source.
     const title = opts.only === "user" ? "User only" : "Assistant only";
-    return { id: `${opts.only}-only`, title, agent: "claude-code", only: opts.only, turns };
+    // Leave child IDs blank until a visible child gets its PDF number.
+    const id = source.index ? "" : `${opts.only}-only`;
+    source.filtered = { id, title, agent: "claude-code", only: opts.only, turns };
+    return source.filtered;
   }
 
   const title =
