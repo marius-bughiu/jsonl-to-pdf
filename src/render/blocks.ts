@@ -28,8 +28,7 @@ function rolePill(
   doc: Doc, theme: Theme, role: Turn["role"], indent: number, firstLine: number, contents?: Contents,
 ): number {
   const palette = theme.palette;
-  const label =
-    role === "user" ? "USER" : role === "assistant" ? "ASSISTANT" : "SYSTEM";
+  const label = role.toUpperCase() as Uppercase<Turn["role"]>;
   const fg =
     role === "user"
       ? palette.userFg
@@ -276,7 +275,8 @@ export function renderBlocks(
         break;
       }
       case "toolCall": {
-        flowProse(doc, theme, plain, styles.toolHeader, `Tool: ${block.name}`);
+        const number = block.callNumber ? ` · #${block.callNumber}` : "";
+        flowProse(doc, theme, plain, styles.toolHeader, `Tool: ${block.name}${number}`);
         spacer(doc, theme, 2);
         const inputText = stringifyInput(block.input);
         if (inputText.trim()) {
@@ -292,8 +292,10 @@ export function renderBlocks(
         break;
       }
       case "toolResult": {
+        const title = block.isError ? "Result (error)" : "Result";
+        const number = block.callNumber ? ` · #${block.callNumber}` : "";
         flowProse(doc, theme, plain,
-          { ...styles.toolHeader, color: theme.palette.muted }, block.isError ? "Result (error)" : "Result");
+          { ...styles.toolHeader, color: theme.palette.muted }, title + number);
         spacer(doc, theme, 2);
         const text = block.output || "(empty)";
         flowCode(
@@ -366,7 +368,7 @@ export function renderBlocks(
             theme,
             plain,
             styles.bodyMuted,
-            `Sub-agent: ${block.agentType ?? "agent"}${block.description ? ` — ${block.description}` : ""} (see appendix)`,
+            `${subagentLabel(block)} (see appendix)`,
           );
           spacer(doc, theme, theme.spacing.paragraph);
           break;
@@ -396,6 +398,11 @@ export function renderBlocks(
   finishGuide();
 }
 
+function subagentLabel(block: Extract<Block, { kind: "subagent" }>): string {
+  if (block.conversation.only) return `Sub-agent ${block.conversation.id}`;
+  return `Sub-agent: ${block.agentType ?? "agent"}${block.description ? ` — ${block.description}` : ""}`;
+}
+
 function renderSubagentInline(
   doc: Doc,
   theme: Theme,
@@ -407,7 +414,8 @@ function renderSubagentInline(
   const subIndent = subagentIndent(theme, depth);
 
   const level = subIndent === contentWidth(theme) / 2 ? `Level ${depth} · ` : "";
-  const badgeText = `${level}Sub-agent: ${block.agentType ?? "agent"}${block.description ? ` — ${block.description}` : ""}`;
+  const note = block.conversation.only === "user" ? " · Prompts may come from the parent agent." : "";
+  const badgeText = level + subagentLabel(block) + note;
   flowProse(doc, theme, { ...bareBox(theme, subIndent), paddingX: 6, paddingY: 3 },
     { font: "bodyBold", size: theme.fontSize.small, color: p.subagentBadgeFg, bg: p.subagentBadgeBg },
     badgeText);

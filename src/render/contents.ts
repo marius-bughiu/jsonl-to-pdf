@@ -35,7 +35,9 @@ export function reserveContents(doc: Doc, theme: Theme, conv: NormalizedConversa
     const range = start + 1 === end ? `Turn ${end}` : `Turns ${start + 1}–${end}`;
     right(range, width - margin, margin + 11);
     // A link may take the reader past the notice on the cover.
-    const notices = [conv.importLoss && "Incomplete import", conv.toolFilter && "Tool filter applied"].filter(Boolean);
+    const notices = [
+      conv.only && conv.title, conv.importLoss && "Incomplete import", conv.toolFilter && "Tool filter applied",
+    ].filter(Boolean);
     if (notices.length) {
       doc.fillColor(palette.accent).text(notices.join(" · "), margin, margin + 29, { lineBreak: false });
     }

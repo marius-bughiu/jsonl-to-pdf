@@ -70,9 +70,9 @@ export const claudeCodeAdapter: Adapter = {
   },
   async load(input, opts = {}): Promise<NormalizedConversation> {
     const state: LoadState = { files: 0 };
-    if (opts.excludeTools?.size) state.tools = new Map();
+    if (opts.only || opts.excludeTools?.size) state.tools = new Map();
     const conv = await loadClaudeCode(input, opts, state);
-    if (state.tools && opts.excludeTools) filterTools(conv, opts.excludeTools, state.tools);
+    if (state.tools) filterTurns(conv, opts, state.tools);
     return { ...conv, importLoss: state.loss, filteredThinking: state.filteredThinking };
   },
 };
@@ -88,11 +88,7 @@ interface LoadState {
   tools?: OriginalTools;
 }
 
-export class ToolFilterError extends Error {
-  constructor(reason: string) {
-    super(`Cannot apply --exclude-tool. ${reason}`);
-  }
-}
+export class ToolFilterError extends Error {}
 
 // Accumulate both IDs across the call and all its results, in any record order.
 // A call without metadata cannot bridge results from two different sessions.
@@ -110,13 +106,16 @@ function checkToolScope(group: ToolScope, record: ToolScope) {
   }
 }
 
-function filterTools(root: NormalizedConversation, names: ReadonlySet<string>, tools: OriginalTools) {
+function filterTurns(root: NormalizedConversation, opts: AdapterOptions, tools: OriginalTools) {
+  const { only, excludeTools: names = new Set<string>() } = opts;
   const counts = { calls: 0, results: 0, subagents: 0 };
   const excludeLauncher = names.has("Task") || names.has("Agent");
 
-  function visit(conv: NormalizedConversation) {
+  function visit(conv: NormalizedConversation, prefix = "") {
     // See all calls in this transcript before resolving even the first result.
-    const calls = new Map<string, ToolScope & { omit: boolean }>();
+    const calls = new Map<string, ToolScope & { omit: boolean; number?: number }>();
+    let callNumber = 0;
+    let childNumber = 0;
     const excludedChildren = new Set<Block>();
     for (const turn of conv.turns) {
       for (const block of turn.blocks) {
@@ -127,12 +126,12 @@ function filterTools(root: NormalizedConversation, names: ReadonlySet<string>, t
         }
         if (calls.has(id)) throw new ToolFilterError("Duplicate tool call ID in one transcript.");
         const omit = names.has(name);
-        calls.set(id, { omit });
+        calls.set(id, { omit, number: only === "assistant" && !omit ? ++callNumber : undefined });
         if (child && omit) excludedChildren.add(child);
       }
     }
 
-    function keep(block: Block): boolean {
+    function keep(block: Block, role: Turn["role"]): boolean {
       if (block.kind === "toolCall" || block.kind === "toolResult") {
         const tool = tools.get(block);
         const call = tool?.id && calls.get(tool.id);
@@ -140,7 +139,10 @@ function filterTools(root: NormalizedConversation, names: ReadonlySet<string>, t
           throw new ToolFilterError("A tool result has no matching call in its transcript.");
         }
         checkToolScope(call, tool);
-        if (!call.omit) return true;
+        if (!call.omit) {
+          if (call.number) block.callNumber = call.number;
+          return only !== "user";
+        }
         if (block.kind === "toolCall") counts.calls++;
         else counts.results++;
         return false;
@@ -153,17 +155,26 @@ function filterTools(root: NormalizedConversation, names: ReadonlySet<string>, t
           counts.subagents++;
           return false;
         }
-        visit(block.conversation);
-        return block.conversation.turns.length > 0;
+        const id = prefix + (childNumber + 1);
+        visit(block.conversation, id + ".");
+        if (!block.conversation.turns.length) return false;
+        // Number visible children only. Use the same reference in the appendix.
+        if (only) block.conversation.id = id;
+        childNumber++;
+        return true;
       }
-      return true;
+      return !only || role === only;
     }
 
     conv.turns = conv.turns.filter((turn) => {
       const { blocks } = turn;
-      turn.blocks = blocks.filter(keep);
-      // Only a remaining result makes a user message a system turn.
-      if (blocks.some((b) => b.kind === "toolResult") && !turn.blocks.some((b) => b.kind === "toolResult")) {
+      turn.blocks = blocks.filter((block) => keep(block, turn.role));
+      if (only) {
+        // A hidden launcher can still contain visible child messages. Don't
+        // attribute that structural heading to either speaker.
+        turn.role = turn.blocks.every((b) => b.kind === "subagent") ? "sub-agents" : only;
+      } else if (blocks.some((b) => b.kind === "toolResult") && !turn.blocks.some((b) => b.kind === "toolResult")) {
+        // Only a remaining result makes an unfiltered user message a system turn.
         turn.role = "user";
       }
       return turn.blocks.length > 0;
@@ -196,11 +207,24 @@ async function loadClaudeCode(
   const doRedact = review || opts.redact;
   const scrub = (s: string) => doRedact && typeof s === "string" ? redact(s) : s;
 
+  function toolResult(cb: AnyContentBlock, record: ClaudeLine): Block {
+    // Keep nested content opaque, even if a tool quotes another message.
+    const result: Block = {
+      kind: "toolResult",
+      toolCallId: scrub(cb.tool_use_id ?? ""),
+      output: scrub(stringifyToolResult(cb.content)),
+      isError: cb.is_error === true,
+    };
+    state.tools?.set(result, { id: cb.tool_use_id, sessionId: record.sessionId, agentId: record.agentId });
+    return result;
+  }
+
   const sessionId = typeof input === "string" ? basename(input, ".jsonl") : "stdin";
   const displayId = scrub(sessionId);
   const subagentsDir = typeof input === "string" ? join(dirname(input), sessionId, "subagents") : undefined;
 
   const turns: Turn[] = [];
+  let sawMessage = false;
   let cwd: string | undefined;
   let gitBranch: string | undefined;
   let model: string | undefined;
@@ -236,18 +260,18 @@ async function loadClaudeCode(
         }
       }
       const subConv = await loadClaudeCode(subFile, opts, state);
-      const displayDescription = description && scrub(description);
+      const displayDescription = opts.only ? undefined : description && scrub(description);
       if (!subConv.title && displayDescription) subConv.title = displayDescription;
       const block: Subagent = {
         kind: "subagent",
         conversation: subConv,
-        agentType,
+        agentType: opts.only ? undefined : agentType,
         description: displayDescription,
       };
       // Even a filtered-out file can make a sibling's description ambiguous.
       const hasTurns = subConv.turns.length > 0;
       if (description?.trim()) {
-        const unique = hasTurns && !candidates.has(description);
+        const unique = !candidates.has(description);
         candidates.set(description, unique ? { child: block } : null);
       }
       if (hasTurns) unassigned.add(block);
@@ -262,15 +286,22 @@ async function loadClaudeCode(
     if (line.value === null) continue;
     const v = line.value;
 
-    // A message-shaped payload on a system, metadata or child record isn't dialogue.
-    if (review && (
-      (v.type !== "user" && v.type !== "assistant") || v.message?.role !== v.type ||
-      v.isMeta || v.isSidechain || v.agentId || v.isCompactSummary
-    )) continue;
+    // Keep the recorded role within each transcript, including child files
+    // marked as sidechains. Only review is restricted to parent dialogue.
+    if (review || opts.only) {
+      if (v.isMeta || v.isCompactSummary || (v.type !== "user" && v.type !== "assistant")) continue;
+      if (review && (v.isSidechain || v.agentId)) continue;
+      if (v.message?.role !== v.type) {
+        if (opts.only && (v.message?.role === "user" || v.message?.role === "assistant")) {
+          throw new ToolFilterError("Conflicting record type and message role. Check the Claude Code transcript.");
+        }
+        continue;
+      }
+    }
 
     if (!cwd && v.cwd) cwd = scrub(v.cwd);
     if (!gitBranch && v.gitBranch) gitBranch = scrub(v.gitBranch);
-    const timestamp = v.timestamp && scrub(v.timestamp);
+    const timestamp = opts.only ? undefined : v.timestamp && scrub(v.timestamp);
     if (timestamp) {
       if (!startedAt) startedAt = timestamp;
       endedAt = timestamp;
@@ -318,7 +349,8 @@ async function loadClaudeCode(
       skipped("unsupportedBlocks", line.lineNumber);
       continue;
     }
-    const uuid = v.uuid && scrub(v.uuid);
+    sawMessage = true;
+    const uuid = opts.only ? undefined : v.uuid && scrub(v.uuid);
 
     if (msg.role === "assistant") {
       if (!model && msg.model) model = scrub(msg.model);
@@ -335,6 +367,8 @@ async function loadClaudeCode(
             } else if (cb.thinking.trim()) {
               state.filteredThinking = true;
             }
+          } else if (opts.only && cb?.type === "tool_result") {
+            blocks.push(toolResult(cb, v));
           } else if (cb?.type === "tool_use") {
             if (review) continue;
             const id = scrub(cb.id ?? "");
@@ -350,6 +384,9 @@ async function loadClaudeCode(
               const desc = (cb.input as { description?: unknown }).description;
               if (typeof desc === "string") {
                 const candidate = candidates.get(desc);
+                if (opts.only && (candidate === null || candidate?.call)) {
+                  throw new ToolFilterError("Ambiguous sub-agent launcher description. Try --no-subagents.");
+                }
                 if (candidate?.call) candidates.set(desc, null);
                 else if (candidate) candidate.call = call;
               }
@@ -384,15 +421,7 @@ async function loadClaudeCode(
             // A sibling text block still belongs to the user in an excerpt.
             if (review) continue;
             isToolResult = true;
-            const out = stringifyToolResult(cb.content);
-            const result: Block = {
-              kind: "toolResult",
-              toolCallId: scrub(cb.tool_use_id ?? ""),
-              output: scrub(out),
-              isError: cb.is_error === true,
-            };
-            state.tools?.set(result, { id: cb.tool_use_id, sessionId: v.sessionId, agentId: v.agentId });
-            blocks.push(result);
+            blocks.push(toolResult(cb, v));
           } else if (cb?.type === "text" && typeof cb.text === "string") {
             if (cb.text.trim()) {
               const text = scrub(cb.text);
@@ -417,7 +446,8 @@ async function loadClaudeCode(
       }
       if (blocks.length > 0) {
         turns.push({
-          role: isToolResult ? "system" : "user",
+          // For speaker selection keep the origin of sibling text and images.
+          role: isToolResult && !opts.only ? "system" : "user",
           blocks,
           timestamp,
           uuid,
@@ -431,7 +461,7 @@ async function loadClaudeCode(
   // only after seeing every call, even if IDs or masked descriptions collide.
   const matches = new Map<Block, Subagent>();
   for (const candidate of candidates.values()) {
-    if (!candidate?.call) continue;
+    if (!candidate?.call || !candidate.child.conversation.turns.length) continue;
     matches.set(candidate.call, candidate.child);
     const tool = state.tools?.get(candidate.call);
     if (tool) tool.child = candidate.child;
@@ -462,6 +492,15 @@ async function loadClaudeCode(
       if (text.length) dialogue.push({ role, blocks: text });
     }
     return { id: "review", title: "Conversation excerpt", turns: dialogue };
+  }
+
+  if (opts.only) {
+    if (fileIndex === 0 && !sawMessage) {
+      throw new ToolFilterError("Expected a Claude Code file or stream with user or assistant messages.");
+    }
+    // Never derive a filtered title, filename or PDF properties from the source.
+    const title = opts.only === "user" ? "User only" : "Assistant only";
+    return { id: `${opts.only}-only`, title, agent: "claude-code", only: opts.only, turns };
   }
 
   const title =
