@@ -55,7 +55,7 @@ export const reviewCommand = defineCommand({
     },
     toc: {
       type: "boolean",
-      description: "Linked table of contents and page numbers. Turns restart at 1.",
+      description: "Linked table of contents, page numbers and PDF bookmarks. Turns restart at 1.",
     },
     output: {
       type: "string",
