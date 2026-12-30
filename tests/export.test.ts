@@ -39,25 +39,26 @@ function assertPdf(bytes: Buffer) {
   assert.match(bytes.subarray(-16).toString(), /%%EOF\s*$/);
 }
 
+function pdfObject(raw: string, id: string) {
+  const start = raw.indexOf(`\n${id} 0 obj\n`);
+  assert.ok(start >= 0);
+  return raw.slice(start, raw.indexOf("\nendobj", start));
+}
+
 // Follow PDFKit's page streams (not images or document properties). Each
 // embedded font maps its own subset IDs to UTF-16BE through a ToUnicode CMap.
 function pageLayout(pdf: Buffer) {
   assertPdf(pdf);
   const raw = pdf.toString("latin1");
-  function object(id: string) {
-    const start = raw.indexOf(`\n${id} 0 obj\n`);
-    assert.ok(start >= 0);
-    return raw.slice(start, raw.indexOf("\nendobj", start));
-  }
   function stream(id: string) {
-    const data = object(id).match(/\nstream\n([\s\S]*?)\nendstream/);
+    const data = pdfObject(raw, id).match(/\nstream\n([\s\S]*?)\nendstream/);
     assert.ok(data);
     return inflateSync(Buffer.from(data[1], "latin1")).toString();
   }
 
   const fonts = new Map<string, { face: string; glyphs: string[] }>();
   for (const [, name, id] of raw.matchAll(/\/(F\d+) (\d+) 0 R/g)) {
-    const font = object(id);
+    const font = pdfObject(raw, id);
     const face = font.match(/\/BaseFont \/[A-Z]+\+([^\s]+)/);
     assert.ok(face);
     const ref = font.match(/\/ToUnicode (\d+) 0 R/);
@@ -111,6 +112,31 @@ function pageText(pdf: Buffer) {
   return pageLines(pdf).join("");
 }
 
+// Follow the catalog's outline links in viewer order, independent of the order
+// in which PDFKit happens to write the objects.
+function checkBookmarks(raw: string, firstPage: string, labels: string[]) {
+  function follow(from: string, key: string) {
+    const ref = from.match(new RegExp(`/${key} (\\d+) 0 R`));
+    assert.ok(ref, `missing /${key} reference`);
+    return pdfObject(raw, ref[1]);
+  }
+  const catalog = follow(raw, "Root");
+  const index = follow(follow(catalog, "Outlines"), "First");
+  assert.match(index, /\/Title \(Table of contents\)/);
+  assert.ok(index.includes(`/Dest [${firstPage} 0 R /Fit]`));
+  assert.doesNotMatch(index, /\/Next /);
+  assert.equal(Number(index.match(/\/Count (\d+)/)?.[1]), labels.length, "expanded turn list");
+  let item = index;
+  for (const [i, label] of labels.entries()) {
+    item = follow(item, i === 0 ? "First" : "Next");
+    assert.equal(item.match(/\/Title \(([^()]*)\)/)?.[1], label);
+    assert.equal(item.match(/\/Dest \(([^()]*)\)/)?.[1], label);
+    assert.doesNotMatch(item, /\/First /);
+  }
+  assert.doesNotMatch(item, /\/Next /);
+  assert.equal(follow(index, "Last"), item);
+}
+
 // Read the printed rows independently of the headings in the body. PDFKit
 // writes the link actions in row order and the destination names in key order.
 function checkContents(pdf: Buffer, roles: string[]) {
@@ -122,8 +148,8 @@ function checkContents(pdf: Buffer, roles: string[]) {
   const starts: typeof rows = [];
   const raw = pdf.toString("latin1");
   const refs = Array.from(raw.matchAll(/(\d+) 0 obj\n<<\n\/Type \/Page\b/g), (m) => m[1]);
-  const destinations = new Map(Array.from(raw.matchAll(/\(([^()\n]+)\) \[(\d+) 0 R \/XYZ/g),
-    (m) => [m[1], m[2]]));
+  const destinations = new Map(Array.from(raw.matchAll(/\(([^()\n]+)\) \[(\d+) 0 R \/XYZ [\d.]+ ([\d.]+)/g),
+    (m) => [m[1], { ref: m[2], top: Number(m[3]) }]));
   assert.equal(refs.length, pages.length);
   assert.equal(destinations.size, roles.length);
   const heading = /^\d+\. (USER|ASSISTANT|SYSTEM|SUB-AGENTS)$/;
@@ -145,7 +171,9 @@ function checkContents(pdf: Buffer, roles: string[]) {
         previous.set(line.x, line.y);
         rows.push({ label: line.text, page: Number(page.text) });
       } else {
-        assert.equal(destinations.get(line.text), refs[i]);
+        const target = destinations.get(line.text);
+        assert.equal(target?.ref, refs[i]);
+        assert.ok(target && target.top > line.y && target.top < line.y + 12, `wrong position for ${line.text}`);
         starts.push({ label: line.text, page: i + 1 });
       }
     }
@@ -154,6 +182,7 @@ function checkContents(pdf: Buffer, roles: string[]) {
   assert.deepEqual(starts.map((entry) => entry.label), labels);
   assert.deepEqual(rows, starts);
   assert.deepEqual(Array.from(raw.matchAll(/\/S \/GoTo\n\/D \(([^()]+)\)/g), (m) => m[1]), labels);
+  checkBookmarks(raw, refs[0], labels);
   return pages.slice(firstBody);
 }
 
@@ -599,7 +628,7 @@ test("a fenced message keeps its heading on the right page without adding a blan
   assert.equal(selected[0].lines.at(-1)!.text, "Oak 47");
 });
 
-test("--toc follows actual page breaks through three contents pages and a long fenced turn", async (t) => {
+test("--toc bookmarks follow actual page breaks through three contents pages and a long fenced turn", async (t) => {
   const { dir, convert } = await fixture(t);
   const roles = Array.from({ length: 141 }, (_, i) => i % 3 ? "ASSISTANT" : "USER");
   const code = Array.from({ length: 108 }, (_, i) => "  рядок_" + i);
@@ -620,7 +649,9 @@ test("--toc follows actual page breaks through three contents pages and a long f
 
   // Apart from heading numbers and footers the entire body should be unchanged.
   await convert("review", "long.jsonl", "-o", "plain.pdf");
-  const plain = pageLayout(await readFile(join(dir, "plain.pdf")));
+  const plainPdf = await readFile(join(dir, "plain.pdf"));
+  assert.doesNotMatch(plainPdf.toString("latin1"), /\/Outlines|\/UseOutlines/);
+  const plain = pageLayout(plainPdf);
   assert.deepEqual(body.map(({ lines }) => lines.slice(0, -1).map((line) => ({
     ...line, text: line.text.replace(/^\d+\. /, ""),
   }))), plain.map((page) => page.lines));
@@ -1222,10 +1253,10 @@ test("help and version never start discovery or conversion", async (t) => {
     assert.match(reviewHelp, /--output.*required/);
     assert.match(reviewHelp, /--turns.*A\.\.B/);
     assert.match(reviewHelp, /--only.*assistant.*user.*after --turns/i);
-    assert.match(reviewHelp, /--toc.*table of contents.*page numbers/);
+    assert.match(reviewHelp, /--toc.*table of contents.*page numbers.*bookmarks/);
     const convertHelp = (await convert("convert", option)).stdout.toString();
     assert.match(convertHelp, /--only.*user.*assistant.*Claude Code.*stdin/i);
-    assert.match(convertHelp, /--toc.*table of contents.*page numbers/);
+    assert.match(convertHelp, /--toc.*table of contents.*page numbers.*bookmarks/);
     assert.match(convertHelp, /--output/);
     assert.match((await convert("list", option)).stdout.toString(), /--titles/);
   }
@@ -1743,7 +1774,8 @@ test("review --toc restarts at 1 without leaking hidden records or range offsets
   const { stdout, stderr } = await convert("review", "SOURCEMARK.jsonl", "--toc", "--turns=2..3", "-o", "pair.pdf");
   assert.equal(stdout.length, 0);
   const pdf = await readFile(join(dir, "pair.pdf"));
-  checkContents(pdf, ["ASSISTANT", "USER"]);
+  const body = checkContents(pdf, ["ASSISTANT", "USER"]);
+  assert.equal(body.length, 1, "both excerpt bookmarks target headings on the same page");
   assert.equal(property(pdf, "Title"), "Conversation excerpt");
   assert.doesNotMatch(stderr.toString() + pdf.toString("latin1") + pageText(pdf), /MARK|Fictional/);
   assert.match(pageText(pdf), /Чай\. \[redacted:bearer\]/);

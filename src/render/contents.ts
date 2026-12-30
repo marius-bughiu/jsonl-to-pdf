@@ -21,6 +21,8 @@ export function reserveContents(doc: Doc, theme: Theme, conv: NormalizedConversa
   const entries: { label: string; page: number }[] = [];
 
   // The document already has a first page. Leave the cursor on the cover.
+  const title = "Table of contents";
+  const outline = doc.outline.addItem(title, { expanded: true });
   for (let i = 0; i < conv.turns.length; i += perPage) doc.addPage();
 
   function right(text: string, edge: number, y: number) {
@@ -30,7 +32,7 @@ export function reserveContents(doc: Doc, theme: Theme, conv: NormalizedConversa
   function drawIndex(start: number) {
     const end = Math.min(start + perPage, entries.length);
     doc.font(fonts.bodyBold).fontSize(fontSize.title).fillColor(palette.fg);
-    doc.text("Table of contents", margin, margin, { lineBreak: false });
+    doc.text(title, margin, margin, { lineBreak: false });
     doc.fontSize(fontSize.body).fillColor(palette.muted);
     const range = start + 1 === end ? `Turn ${end}` : `Turns ${start + 1}–${end}`;
     right(range, width - margin, margin + 11);
@@ -65,6 +67,12 @@ export function reserveContents(doc: Doc, theme: Theme, conv: NormalizedConversa
     record(role) {
       const label = `${entries.length + 1}. ${role}`;
       entries.push({ label, page: doc.bufferedPageRange().count });
+      // PDFKit defaults to fitting the whole page. Reuse the title's PDF string
+      // as the named destination so even turns on the same page jump separately.
+      const { outlineData } = outline.addItem(label) as PDFKit.PDFOutline & {
+        outlineData: { Title: unknown; Dest: unknown };
+      };
+      outlineData.Dest = outlineData.Title;
       return label;
     },
     finish() {

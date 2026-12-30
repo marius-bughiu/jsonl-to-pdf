@@ -190,7 +190,15 @@ jsonl-to-pdf convert session.jsonl --toc -o indexed.pdf
 
 Each visible main heading gets one entry. Nested replies keep their unnumbered headings. In the first example the index lists **1. USER** and **2. ASSISTANT**. It starts at 1 for the selected excerpt and includes no message previews or original positions. Full exports still include their usual content and metadata.
 
-Use the flag once. It buffers pages in memory to fill in the index after layout. Omit it for the usual streaming export without an index or page numbers.
+Use the flag once. It buffers pages in memory to fill in the index after layout. Omit it for the usual streaming export without an index, bookmarks or page numbers.
+
+### Jump between turns with PDF bookmarks
+
+Run `jsonl-to-pdf review --help` or `jsonl-to-pdf convert --help` with the build and command you plan to use. Look for **PDF bookmarks** in the `--toc` description. Earlier builds can print an index without adding bookmarks.
+
+Export with [`--toc`](#find-a-turn-on-paper). Open your PDF viewer's **Bookmarks** or **Outline** panel and expand **Table of contents** if needed. Select a numbered role to jump to its heading from anywhere in the PDF. Select **Table of contents** itself to return to the first index page.
+
+Turn bookmarks show only the number and role printed in the index. Numbering starts at 1 after selection and filtering. Nested replies have no bookmarks.
 
 ### Export visible Codex CLI messages
 
@@ -252,7 +260,7 @@ Specify `-o` or `--output` at most once. On **main**, extra files, conflicting i
 | `--exclude-tool <name>` | [Omit a tool and its results](#omit-noisy-tools-from-a-full-export) by exact name. Repeat for more tools. Claude Code file or stdin only. |
 | `--no-thinking` | Hide assistant *thinking* blocks only. |
 | `--dark` | Dark theme. Looks great on a screen, less great on paper. |
-| `--toc` | Add a [linked table of contents and printed page numbers](#find-a-turn-on-paper). Also available with `review`. |
+| `--toc` | Add a [linked table of contents and printed page numbers](#find-a-turn-on-paper) plus [PDF bookmarks](#jump-between-turns-with-pdf-bookmarks). Also available with `review`. |
 | `--redact` | Mask recognized patterns for AWS keys, GitHub tokens, OpenAI/Anthropic keys, `Bearer` headers, Slack tokens and private keys. |
 | `--agent <id>` | Select `claude-code` or `codex-exec` once. Only Claude Code is auto-detected. |
 
