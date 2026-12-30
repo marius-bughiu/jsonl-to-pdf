@@ -573,6 +573,45 @@ test("embedded faces wrap long words and tool output, and review ignores private
   assert.equal(pageText(pdf), "Conversation excerptturns: 1USERBucurești [redacted:github-token]" + "Ж".repeat(65));
 });
 
+for (const [mode, marker] of [["convert", "- "], ["review", "1. "]] as const) {
+  test(`${mode} keeps a list marker with the start of an oversized word across a page break`, async (t) => {
+    const { dir, convert } = await fixture(t);
+    for (const count of [40, 41, 42]) {
+      const dialogue = [
+        message("user", "Ready?"),
+        message("assistant", "row\n".repeat(count) + marker + "Ж".repeat(59)),
+      ];
+      if (mode === "review") dialogue.unshift(message("assistant", "Before the excerpt"));
+      await writeFile(join(dir, "list.jsonl"), dialogue.join("\n"));
+      const flags = mode === "review" ? ["--turns=2..3"] : [];
+      await convert(mode, "list.jsonl", ...flags, "--toc", "-o", count + ".pdf");
+      const body = checkContents(await readFile(join(dir, count + ".pdf")), ["USER", "ASSISTANT"]);
+      // The first body page has room for 42 lines of the reply, including the list.
+      const reply = body.map(({ lines }) => lines.slice(0, -1).map((line) => line.text));
+      reply[0] = reply[0].slice(reply[0].indexOf("2. ASSISTANT") + 1);
+      const expected = [...Array(count).fill("row"), marker + "Ж".repeat(57), "ЖЖ"];
+      assert.deepEqual(reply, [expected.slice(0, 42), expected.slice(42)].filter((page) => page.length));
+    }
+  });
+}
+
+test("compact prose splits only overwide words and preserves marker spacing and accents", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const fit = "Ж".repeat(57);
+  const accented = "Ж".repeat(55) + "\u0301";
+  const lines = [
+    "- Short item", "- " + fit, "- " + fit + "Ж", "- " + fit + "ЖЖ",
+    "  •\t" + accented + "ЖЖЖЖ end", fit + " notes", "Label " + fit + "ЖЖ",
+  ];
+  await writeFile(join(dir, "list.jsonl"), message("assistant", lines.join("\r\n")));
+  const { stdout } = await convert("list.jsonl", "--compact", "-o", "-");
+  // 58 letters fit a fresh line. Only the 59th makes a hard break necessary.
+  assert.deepEqual(pageLines(stdout).slice(3), [
+    "- Short item", "- " + fit, "- ", fit + "Ж", "- " + fit, "ЖЖ",
+    "  •    " + accented, "ЖЖЖЖ end", fit + " ", "notes", "Label ", fit + "Ж", "Ж",
+  ]);
+});
+
 test("fenced dialogue keeps selectable code, spacing and page breaks in both themes and review", async (t) => {
   const { dir, convert } = await fixture(t);
   const rows = Array.from({ length: 75 }, (_, i) => "  tree_" + (i + 1));
@@ -1548,6 +1587,17 @@ function capture(...items: string[]) {
     '{"type":"turn.completed","usage":{"input_tokens":1234567},"text":"ENDMARK"}',
   ].join("\n");
 }
+
+test("Codex visible prose keeps a heading marker with the first letters on the last line", async (t) => {
+  const { convert } = await fixture(t);
+  const result = convert("-", execFlag, "--toc", "-o", "-");
+  result.child.stdin!.end(capture(execMessage("item", "row\n".repeat(44) + "## " + "Ж".repeat(59))));
+  const { stdout } = await result;
+  const body = checkContents(stdout, ["ASSISTANT"]);
+  assert.equal(body.length, 2);
+  assert.equal(body[0].lines.at(-2)!.text, "## " + "Ж".repeat(56));
+  assert.deepEqual(body[1].lines.slice(0, -1).map((line) => line.text), ["ЖЖЖ"]);
+});
 
 test("--toc indexes one visible Codex turn across mixed events and replayed messages", async (t) => {
   const { convert } = await fixture(t);

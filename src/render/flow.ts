@@ -88,6 +88,8 @@ function hardWrap(doc: Doc, text: string, maxWidth: number, preferWhitespace = f
   return lines;
 }
 
+const proseMarker = /^\s*(?:[-+*•–—]|#{1,6}|\d{1,9}[.)])\s+$/u;
+
 function wrap(doc: Doc, text: string, maxWidth: number, mode: "prose" | "code" | "toolResult"): string[] {
   const out: string[] = [];
   for (const para of printableText(doc, text).split("\n")) {
@@ -106,9 +108,14 @@ function wrap(doc: Doc, text: string, maxWidth: number, mode: "prose" | "code" |
         line += word;
         continue;
       }
-      if (line.trim()) out.push(line);
-      line = word.trimStart();
-      if (doc.widthOfString(line) > maxWidth) {
+      // Only split a word that cannot fit on a fresh line. In that case
+      // measure the marker and word together so the first chunk uses the space left.
+      const next = word.trimStart();
+      const needsSplit = doc.widthOfString(next) > maxWidth;
+      const keepMarker = needsSplit && proseMarker.test(line);
+      if (!keepMarker && line.trim()) out.push(line);
+      line = keepMarker ? line + next : next;
+      if (needsSplit) {
         const chunks = hardWrap(doc, line, maxWidth);
         line = chunks.pop()!;
         for (const chunk of chunks) out.push(chunk);
