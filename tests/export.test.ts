@@ -628,6 +628,75 @@ test("a fenced message keeps its heading on the right page without adding a blan
   assert.equal(selected[0].lines.at(-1)!.text, "Oak 47");
 });
 
+function timedDialogue(count: number, last: string) {
+  return ["Ready?", Array(count).fill("row").join("\n"), last].map((content, i) => {
+    const role = i === 1 ? "assistant" : "user";
+    const timestamp = `2026-03-05T05:00:0${i}Z`;
+    return JSON.stringify({ type: role, sessionId: "synthetic", timestamp, message: { role, content } });
+  }).join("\n");
+}
+
+test("a turn's timestamp and first line fit with its bookmark or move together", async (t) => {
+  const { dir, convert } = await fixture(t);
+  for (const count of [36, 37, 38]) {
+    await writeFile(join(dir, "timed.jsonl"), timedDialogue(count, "Next question?"));
+    const { stdout } = await convert("convert", "timed.jsonl", "--toc", "-o", "-");
+    const body = checkContents(stdout, ["USER", "ASSISTANT", "USER"]);
+    assert.equal(body.length, count === 36 ? 1 : 2);
+    assert.deepEqual(body.at(-1)!.lines.slice(-4, -1).map((l) => l.text),
+      ["3. USER", "2026-03-05 05:00:02Z", "Next question?"]);
+  }
+});
+
+test("a full page of leading whitespace can flow without splitting the heading and timestamp", async (t) => {
+  const { dir, convert } = await fixture(t);
+  for (const count of [37, 38]) {
+    await writeFile(join(dir, "long-gap.jsonl"), timedDialogue(count, "\n".repeat(50) + "Next question?"));
+    const { stdout } = await convert("long-gap.jsonl", "--toc", "-o", "-");
+    const body = checkContents(stdout, ["USER", "ASSISTANT", "USER"]);
+    assert.equal(body.length, count === 37 ? 2 : 3);
+    assert.deepEqual(body.at(-2)!.lines.slice(-3, -1).map((l) => l.text), ["3. USER", "2026-03-05 05:00:02Z"]);
+    assert.equal(body.at(-1)!.lines[0].text, "Next question?");
+  }
+});
+
+test("compact without an index keeps whitespace through the first visible prose line", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const question = "  Încă o întrebare?  ";
+  const last = ["", " \t", question, "Another line"].join("\r\n");
+  for (const count of [34, 35]) {
+    await writeFile(join(dir, "spaces.jsonl"), timedDialogue(count, last));
+    const { stdout } = await convert("spaces.jsonl", "--compact", "-o", "-");
+    const pages = pageLayout(stdout);
+    // At 34 rows only the question fits. The following line can break normally.
+    const text = pages[count === 34 ? 0 : 1].lines.map((l) => l.text);
+    const start = text.lastIndexOf("USER");
+    assert.deepEqual(text.slice(start, start + 4),
+      ["USER", "2026-03-05 05:00:02Z", "     ", question]);
+    assert.equal(pages[1].lines.at(-1)!.text, "Another line");
+  }
+});
+
+for (const mode of ["convert", "review"]) {
+  test(`${mode} keeps the heading, leading whitespace, fence label and first code line together`, async (t) => {
+    const { dir, convert } = await fixture(t);
+    const code = "const oraș = 'Iași';";
+    for (const count of [35, 36, 37, 38, 39]) {
+      const lines = [
+        message("user", "Ready?"), message("assistant", Array(count).fill("row").join("\n")),
+        message("user", ["", "```ts", code, "```"].join("\n")),
+      ];
+      if (mode === "review") lines.unshift(message("assistant", "Before the excerpt"));
+      await writeFile(join(dir, "fence.jsonl"), lines.join("\n"));
+      const flags = mode === "review" ? ["--turns=2..4"] : [];
+      await convert(mode, "fence.jsonl", ...flags, "--toc", "-o", count + ".pdf");
+      const body = checkContents(await readFile(join(dir, count + ".pdf")), ["USER", "ASSISTANT", "USER"]);
+      assert.equal(body.length, count === 35 ? 1 : 2);
+      assert.deepEqual(body.at(-1)!.lines.slice(-4, -1).map((l) => l.text), ["3. USER", "ts", code]);
+    }
+  });
+}
+
 test("--toc bookmarks follow actual page breaks through three contents pages and a long fenced turn", async (t) => {
   const { dir, convert } = await fixture(t);
   const roles = Array.from({ length: 141 }, (_, i) => i % 3 ? "ASSISTANT" : "USER");
