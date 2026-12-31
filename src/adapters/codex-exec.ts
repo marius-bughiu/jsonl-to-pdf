@@ -81,6 +81,7 @@ export const codexExecAdapter: Adapter = {
       title: "Assistant messages",
       turns: [{
         role: "assistant",
+        messagePerBlock: true,
         blocks: Array.from(messages.values(), (text) => ({ kind: "text", text: redact(text) })),
       }],
       importLoss: loss.malformedLines ? loss : undefined,

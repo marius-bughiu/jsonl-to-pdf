@@ -81,7 +81,7 @@ export const convertCommand = defineCommand({
     },
     toc: {
       type: "boolean",
-      description: "Add a linked table of contents, page numbers and PDF bookmarks for main turns.",
+      description: "Add a linked table of contents, page numbers and PDF bookmarks for main turns and Codex messages.",
     },
     redact: {
       type: "boolean",

@@ -35,6 +35,7 @@ test("codex-exec is explicit and preserves first completion order by original ID
   const conv = await adapter.load(stream);
   assert.equal(conv.importLoss, undefined);
   assert.deepEqual(conv.turns, [{
+    messagePerBlock: true,
     role: "assistant", blocks: ["Green", "Blue", "Green"].map((text) => ({ kind: "text", text })),
   }]);
 });
@@ -48,6 +49,7 @@ test("review selection keeps a normalized Codex turn whole and never invents a u
   ), { review: true });
   const range = { start: 1, end: 1 };
   assert.deepEqual(selectReviewTurns(conv.turns, range, "assistant"), [{
+    messagePerBlock: true,
     role: "assistant", blocks: [{ kind: "text", text: "Ready" }, { kind: "text", text: "[redacted:bearer]" }],
   }]);
   assert.deepEqual(selectReviewTurns(conv.turns, range, "user"), []);

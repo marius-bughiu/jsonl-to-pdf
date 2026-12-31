@@ -21,6 +21,8 @@ export type Role = Speaker | "system" | "sub-agents";
 export interface Turn {
   role: Role;
   blocks: Block[];
+  /** Each source block is a separate completed message within this turn. */
+  messagePerBlock?: boolean;
   timestamp?: string;
   uuid?: string;
 }

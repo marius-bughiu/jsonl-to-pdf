@@ -5,12 +5,18 @@ import type { Theme } from "./theme.js";
 
 export interface Contents {
   record(role: Uppercase<Role>): string;
+  recordMessage(label: string): void;
   finish(): void;
 }
 
-// Each visible main heading takes exactly one row. Reserve the front pages
+// PDFKit's types omit the underlying outline dictionary.
+type Bookmark = PDFKit.PDFOutline & {
+  outlineData: { Title: unknown; Dest: unknown; Count?: number };
+};
+
+// Each visible turn or message heading takes one row. Reserve the front pages
 // before laying out the body so even the first recorded page is absolute.
-export function reserveContents(doc: Doc, theme: Theme, conv: NormalizedConversation): Contents {
+export function reserveContents(doc: Doc, theme: Theme, conv: NormalizedConversation, messageCount = 0): Contents {
   const { page: { height, width, margin }, fontSize, palette } = theme;
   const rowHeight = 21;
   const top = margin + 68;
@@ -22,8 +28,22 @@ export function reserveContents(doc: Doc, theme: Theme, conv: NormalizedConversa
 
   // The document already has a first page. Leave the cursor on the cover.
   const title = "Table of contents";
-  const outline = doc.outline.addItem(title, { expanded: true });
-  for (let i = 0; i < conv.turns.length; i += perPage) doc.addPage();
+  const rowCount = conv.turns.length + messageCount;
+  // PDFKit's expanded option counts direct children only. Include the visible
+  // message bookmarks under the assistant when the outline has another level.
+  const outline = doc.outline.addItem(title, { expanded: !messageCount }) as Bookmark;
+  if (messageCount) outline.outlineData.Count = rowCount;
+  let turn: PDFKit.PDFOutline;
+  for (let i = 0; i < rowCount; i += perPage) doc.addPage();
+
+  function addEntry(parent: PDFKit.PDFOutline, label: string) {
+    entries.push({ label, page: doc.bufferedPageRange().count });
+    // Both the printed link and bookmark use the heading's exact position,
+    // even when several headings share a page.
+    const item = parent.addItem(label, { expanded: true }) as Bookmark;
+    item.outlineData.Dest = item.outlineData.Title;
+    return item;
+  }
 
   function right(text: string, edge: number, y: number) {
     doc.text(text, edge - doc.widthOfString(text), y, { lineBreak: false });
@@ -34,7 +54,8 @@ export function reserveContents(doc: Doc, theme: Theme, conv: NormalizedConversa
     doc.font(fonts.bodyBold).fontSize(fontSize.title).fillColor(palette.fg);
     doc.text(title, margin, margin, { lineBreak: false });
     doc.fontSize(fontSize.body).fillColor(palette.muted);
-    const range = start + 1 === end ? `Turn ${end}` : `Turns ${start + 1}–${end}`;
+    const range = messageCount ? "Turn 1"
+      : start + 1 === end ? `Turn ${end}` : `Turns ${start + 1}–${end}`;
     right(range, width - margin, margin + 11);
     // A link may take the reader past the notice on the cover.
     const notices = [
@@ -51,12 +72,12 @@ export function reserveContents(doc: Doc, theme: Theme, conv: NormalizedConversa
       const y = top + row * rowHeight;
       if (row === 0) {
         doc.font(fonts.bodyBold).fontSize(fontSize.body).fillColor(palette.muted);
-        doc.text("Main turn", x, y - rowHeight, { lineBreak: false });
+        doc.text(messageCount ? "Turn and messages" : "Main turn", x, y - rowHeight, { lineBreak: false });
         right("Page", x + column, y - rowHeight);
       }
       doc.rect(x, y, column, 0.6).fill(palette.rule);
       doc.font(fonts.body).fillColor(palette.fg);
-      doc.text(label, x, y + 4, { lineBreak: false });
+      doc.text(label, x + (messageCount && i > 0 ? 12 : 0), y + 4, { lineBreak: false });
       doc.font(fonts.bodyBold).fillColor(palette.accent);
       right(String(page), x + column, y + 4);
       doc.goTo(x, y, column, rowHeight, label);
@@ -66,14 +87,11 @@ export function reserveContents(doc: Doc, theme: Theme, conv: NormalizedConversa
   return {
     record(role) {
       const label = `${entries.length + 1}. ${role}`;
-      entries.push({ label, page: doc.bufferedPageRange().count });
-      // PDFKit defaults to fitting the whole page. Reuse the title's PDF string
-      // as the named destination so even turns on the same page jump separately.
-      const { outlineData } = outline.addItem(label) as PDFKit.PDFOutline & {
-        outlineData: { Title: unknown; Dest: unknown };
-      };
-      outlineData.Dest = outlineData.Title;
+      turn = addEntry(outline, label);
       return label;
+    },
+    recordMessage(label) {
+      addEntry(turn, label);
     },
     finish() {
       const total = doc.bufferedPageRange().count;

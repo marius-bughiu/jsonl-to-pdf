@@ -118,7 +118,7 @@ function pageText(pdf: Buffer) {
 
 // Follow the catalog's outline links in viewer order, independent of the order
 // in which PDFKit happens to write the objects.
-function checkBookmarks(raw: string, firstPage: string, labels: string[]) {
+function checkBookmarks(raw: string, firstPage: string, labels: string[], messages: string[]) {
   function follow(from: string, key: string) {
     const ref = from.match(new RegExp(`/${key} (\\d+) 0 R`));
     assert.ok(ref, `missing /${key} reference`);
@@ -129,21 +129,25 @@ function checkBookmarks(raw: string, firstPage: string, labels: string[]) {
   assert.match(index, /\/Title \(Table of contents\)/);
   assert.ok(index.includes(`/Dest [${firstPage} 0 R /Fit]`));
   assert.doesNotMatch(index, /\/Next /);
-  assert.equal(Number(index.match(/\/Count (\d+)/)?.[1]), labels.length, "expanded turn list");
-  let item = index;
-  for (const [i, label] of labels.entries()) {
-    item = follow(item, i === 0 ? "First" : "Next");
-    assert.equal(item.match(/\/Title \(([^()]*)\)/)?.[1], label);
-    assert.equal(item.match(/\/Dest \(([^()]*)\)/)?.[1], label);
-    assert.doesNotMatch(item, /\/First /);
+  function checkItems(parent: string, titles: string[], children: string[] = []) {
+    assert.equal(Number(parent.match(/\/Count (\d+)/)?.[1]), titles.length + children.length, "visible bookmarks");
+    let item = parent;
+    for (const [i, label] of titles.entries()) {
+      item = follow(item, i === 0 ? "First" : "Next");
+      assert.equal(item.match(/\/Title \(([^()]*)\)/)?.[1], label);
+      assert.equal(item.match(/\/Dest \(([^()]*)\)/)?.[1], label);
+      if (children.length) checkItems(item, children);
+      else assert.doesNotMatch(item, /\/First /);
+    }
+    assert.doesNotMatch(item, /\/Next /);
+    assert.equal(follow(parent, "Last"), item);
   }
-  assert.doesNotMatch(item, /\/Next /);
-  assert.equal(follow(index, "Last"), item);
+  checkItems(index, labels, messages);
 }
 
 // Read the printed rows independently of the headings in the body. PDFKit
 // writes the link actions in row order and the destination names in key order.
-function checkContents(pdf: Buffer, roles: string[]) {
+function checkContents(pdf: Buffer, roles: string[], messageCount = 0) {
   const pages = pageLayout(pdf);
   const { margin, width, height } = makeTheme(false).page;
   const firstBody = pages.findIndex(({ lines }) => lines[0]?.text !== "Table of contents");
@@ -155,9 +159,13 @@ function checkContents(pdf: Buffer, roles: string[]) {
   const destinations = new Map(Array.from(raw.matchAll(/\(([^()\n]+)\) \[(\d+) 0 R \/XYZ [\d.]+ ([\d.]+)/g),
     (m) => [m[1], { ref: m[2], top: Number(m[3]) }]));
   assert.equal(refs.length, pages.length);
-  assert.equal(destinations.size, roles.length);
-  const heading = /^\d+\. (USER|ASSISTANT|SYSTEM|SUB-AGENTS)$/;
+  const turns = roles.map((role, i) => `${i + 1}. ${role}`);
+  const messages = Array.from({ length: messageCount }, (_, i) => `Message ${i + 1}`);
+  const labels = [...turns, ...messages];
+  assert.equal(destinations.size, labels.length);
+  const heading = /^(?:\d+\. (USER|ASSISTANT|SYSTEM|SUB-AGENTS)|Message \d+)$/;
   for (const [i, { lines }] of pages.entries()) {
+    if (messageCount && i < firstBody) assert.equal(lines[1].text, "Turn 1");
     const footer = lines.at(-1)!;
     assert.equal(footer.text, `Page ${i + 1} of ${pages.length}`);
     assert.ok(footer.y > 15 && footer.y < margin);
@@ -186,11 +194,10 @@ function checkContents(pdf: Buffer, roles: string[]) {
       }
     }
   }
-  const labels = roles.map((role, i) => `${i + 1}. ${role}`);
   assert.deepEqual(starts.map((entry) => entry.label), labels);
   assert.deepEqual(rows, starts);
   assert.deepEqual(Array.from(raw.matchAll(/\/S \/GoTo\n\/D \(([^()]+)\)/g), (m) => m[1]), labels);
-  checkBookmarks(raw, refs[0], labels);
+  checkBookmarks(raw, refs[0], turns, messages);
   return pages.slice(firstBody);
 }
 
@@ -1695,18 +1702,97 @@ test("Codex visible prose keeps a heading marker with the first letters on the l
   assert.deepEqual(body[1].lines.slice(0, -1).map((line) => line.text), ["ЖЖЖ"]);
 });
 
-test("--toc indexes one visible Codex turn across mixed events and replayed messages", async (t) => {
+test("--toc targets both short Codex messages on the same page within one turn", async (t) => {
   const { convert } = await fixture(t);
   const first = execMessage("IDMARK", "First");
   const result = convert("-", execFlag, "--toc", "-o", "-");
   result.child.stdin!.end(capture(first, '{"type":"item.completed","item":{"type":"reasoning","text":"HIDDEN"}}',
     first, execMessage("b", "Bearer " + "Fictional".repeat(3))));
   const { stdout } = await result;
-  const body = checkContents(stdout, ["ASSISTANT"]);
+  const body = checkContents(stdout, ["ASSISTANT"], 2);
+  assert.equal(body.length, 1);
   assert.deepEqual(body[0].lines.slice(0, -1).map((l) => l.text), [
-    "Assistant messages", "turns: 1", "1. ASSISTANT", "First", "[redacted:bearer]",
+    "Assistant messages", "turns: 1", "1. ASSISTANT", "Message 1", "First", "Message 2", "[redacted:bearer]",
   ]);
   assert.doesNotMatch(pageText(stdout) + stdout.toString("latin1"), /HIDDEN|MARK|Fictional/);
+});
+
+test("Codex distinguishes a replayed reply on page 3 from an ordinary line break", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const rows = Array.from({ length: 45 }, (_, i) => `Surveying row ${i + 1}.`);
+  const reply = "Both trees are in bloom.";
+  const second = execMessage("REPLYMARK", reply);
+  await writeFile(join(dir, execFileName), capture(execMessage("first", rows.join("\n")), second, second));
+  const joined = execMessage("single", [...rows, reply].join("\n"));
+  for (const indexed of [false, true]) {
+    const flags = [execFlag, ...(indexed ? ["--toc"] : []), "-o", "-"];
+    const role = indexed ? "1. ASSISTANT" : "ASSISTANT";
+    function bodyLines(pdf: Buffer, messages: number) {
+      const pages = indexed ? checkContents(pdf, ["ASSISTANT"], messages) : pageLayout(pdf);
+      return pages.map(({ lines }) => (indexed ? lines.slice(0, -1) : lines).map((l) => l.text));
+    }
+    const { stdout } = await convert(execFileName, ...flags);
+    assert.deepEqual(bodyLines(stdout, 2), [
+      ["Assistant messages", "turns: 1", role, "Message 1", ...rows],
+      ["Message 2", reply],
+    ]);
+    assert.doesNotMatch(stdout.toString("latin1") + pageText(stdout), /MARK/);
+    if (!indexed) assert.doesNotMatch(stdout.toString("latin1"), /\/Outlines|\/GoTo/);
+
+    const pipe = convert("-", ...flags);
+    pipe.child.stdin!.end(capture(joined, joined));
+    assert.deepEqual(bodyLines((await pipe).stdout, 0), [
+      ["Assistant messages", "turns: 1", role, ...rows], [reply],
+    ]);
+  }
+});
+
+test("Codex moves the message heading and bookmark with the first line when only the heading fits", async (t) => {
+  const { convert } = await fixture(t);
+  for (const count of [42, 43]) {
+    const pipe = convert("-", execFlag, "--toc", "-o", "-");
+    pipe.child.stdin!.end(capture(execMessage("first", Array(count).fill("Row").join("\n")), execMessage("next", "Done.")));
+    const body = checkContents((await pipe).stdout, ["ASSISTANT"], 2);
+    assert.equal(body.length, count === 42 ? 1 : 2);
+    assert.deepEqual(body.at(-1)!.lines.slice(-3, -1).map((l) => l.text), ["Message 2", "Done."]);
+  }
+});
+
+test("Codex indexes equal text from different IDs and counts messages before splitting fences", async (t) => {
+  const { convert } = await fixture(t);
+  const first = execMessage("first", "Same.");
+  const pipe = convert("-", execFlag, "--toc", "-o", "-");
+  pipe.child.stdin!.end(capture(first, execMessage("other", "Same."), first,
+    execMessage("third", "Before\n```text\nOrchard\n```\nAfter")));
+  const { stdout } = await pipe;
+  const [page] = checkContents(stdout, ["ASSISTANT"], 3);
+  assert.deepEqual(page.lines.slice(3, -1).map((l) => l.text), [
+    "Message 1", "Same.", "Message 2", "Same.", "Message 3", "Before", "text", "Orchard", "After",
+  ]);
+});
+
+test("Codex reserves enough index pages for one turn with many messages", async (t) => {
+  const { convert } = await fixture(t);
+  // Two columns hold 64 rows. The parent takes one of them.
+  for (const count of [63, 64]) {
+    const items = Array.from({ length: count }, (_, i) => execMessage("id" + i, "Row " + i));
+    const pipe = convert("-", execFlag, "--toc", "-o", "-");
+    pipe.child.stdin!.end(capture(...items, items[0]));
+    const { stdout } = await pipe;
+    const body = checkContents(stdout, ["ASSISTANT"], count);
+    assert.equal(pageLines(stdout).filter((line) => line === "Table of contents").length, count === 63 ? 1 : 2);
+    assert.deepEqual(body.at(-1)!.lines.slice(-3, -1).map((l) => l.text), [`Message ${count}`, `Row ${count - 1}`]);
+  }
+});
+
+test("Claude Code text blocks stay under one heading even for a file named codex-exec", async (t) => {
+  const { dir, convert } = await fixture(t);
+  await writeFile(join(dir, "codex-exec.jsonl"), message("assistant", [
+    { type: "text", text: "One" }, { type: "text", text: "Two" },
+  ]));
+  const { stdout } = await convert("codex-exec.jsonl", "--toc", "-o", "-");
+  const [page] = checkContents(stdout, ["ASSISTANT"]);
+  assert.deepEqual(page.lines.slice(-4, -1).map((l) => l.text), ["1. ASSISTANT", "One", "Two"]);
 });
 
 test("codex-exec exports only masked visible text across file/stdin and file/stdout", async (t) => {
@@ -1734,7 +1820,7 @@ test("codex-exec exports only masked visible text across file/stdin and file/std
       if (output !== "-") assert.equal(await realpath(stdout.toString().trim()), await realpath(join(dir, output)));
       const pdf = output === "-" ? stdout : await readFile(join(dir, output));
       assert.deepEqual(pageLines(pdf), [
-        "Assistant messages", "turns: 1", "ASSISTANT", "Orchard [redacted:bearer]", "Two trees.",
+        "Assistant messages", "turns: 1", "ASSISTANT", "Message 1", "Orchard [redacted:bearer]", "Message 2", "Two trees.",
       ]);
       assert.doesNotMatch(pdf.toString("latin1"), /MARK|DemoHeader|TestMiddle|DemoTail|\/Subtype\s*\/Image/);
       assert.equal(property(pdf, "Title"), "Assistant messages");
@@ -1768,7 +1854,7 @@ test("codex-exec warns in stderr and the PDF without guessing an untyped complet
   assert.doesNotMatch(log, /MARK|m2|answer/);
   assert.deepEqual(pageLines(stdout), [
     "Incomplete import. Some content was skipped.", "Assistant messages", "turns: 1",
-    "ASSISTANT", "First answer", "Third answer",
+    "ASSISTANT", "Message 1", "First answer", "Message 2", "Third answer",
   ]);
 });
 
@@ -1785,7 +1871,7 @@ test("codex-exec counts each damaged line once and bounds the incomplete import 
   assert.equal(log.match(/Incomplete import/g)?.length, 1);
   assert.match(log, /26 malformed lines \(e.g. line 5, line 6, line 7, line 8, line 9\)/);
   assert.doesNotMatch(log + pageText(stdout), /MARK/);
-  assert.match(pageText(stdout), /^Incomplete import.*ASSISTANTReadyDone$/);
+  assert.match(pageText(stdout), /^Incomplete import.*ASSISTANTMessage 1ReadyMessage 2Done$/);
 });
 
 function safeFailure(code: number) {
