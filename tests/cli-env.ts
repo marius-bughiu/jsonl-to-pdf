@@ -1,7 +1,25 @@
-import { join } from "node:path";
+import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import type { TestContext } from "node:test";
+
+// Keep even an empty history outside the working directory checked for exports.
+export async function cliDirectory(t: TestContext) {
+  const home = await mkdtemp(join(tmpdir(), "j2pdf-test-"));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const dir = join(home, "work");
+  await mkdir(dir);
+  await mkdir(projectsDir(dir), { recursive: true });
+  return dir;
+}
+
+export function projectsDir(dir: string) {
+  return join(cliEnv(dir).CLAUDE_CONFIG_DIR, "projects");
+}
 
 // Each CLI child sees only this test's home and its synthetic projects.
-export function cliEnv(dir: string) {
+export function cliEnv(cwd: string) {
+  const dir = dirname(cwd);
   const config = join(dir, ".config");
   const data = join(dir, ".local", "share");
   return {
