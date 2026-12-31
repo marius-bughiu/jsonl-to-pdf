@@ -1,10 +1,11 @@
-import { cancel, confirm, intro, isCancel, log, outro, password, select, text } from "@clack/prompts";
+import { cancel, confirm, intro, isCancel, log, outro, password, text } from "@clack/prompts";
 import { existsSync } from "node:fs";
 import { stripVTControlCharacters } from "node:util";
 import pc from "picocolors";
 import { listSessions, loadSessionTitles, type SessionSummary } from "../discovery/sessions.js";
 import { ExitCode } from "../utils/exit.js";
 import { redact } from "../utils/redact.js";
+import { choose } from "./menu.js";
 
 export interface PickResult {
   session: SessionSummary;
@@ -15,21 +16,6 @@ function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes}B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)}KB`;
   return `${(bytes / 1024 / 1024).toFixed(1)}MB`;
-}
-
-async function choose<T extends { label: string }>(message: string, choices: T[]): Promise<T> {
-  // Pass only labels and positions to Clack. Masked IDs need not be unique.
-  const options = choices.map(({ label }, value) => ({ label, value }));
-  // Allow for wrapped labels, prompt headers and Clack's minimum of five choices.
-  const rows = process.stdout.rows ?? 24;
-  const columns = process.stdout.columns || 80;
-  const lines = options.reduce((max, { label }) =>
-    Math.max(max, Math.ceil((stripVTControlCharacters(label).length + 6) / columns)), 1);
-  const index = await select<typeof options, number>({
-    message, options, maxItems: Math.max(5, Math.floor((rows - 7) / lines)),
-  });
-  if (isCancel(index)) cancelled();
-  return choices[index];
 }
 
 function formatRelative(d: Date): string {
@@ -54,34 +40,13 @@ function oneLine(value: string) {
 }
 
 function sessionChoices(sessions: SessionSummary[], display: (value: string) => string) {
-  const choices = sessions.map((session) => {
+  return sessions.map((session) => {
     const id = display(session.sessionId);
     const title = display(session.title ?? "");
-    const masked = id !== session.sessionId;
-    const fallback = masked ? id : id.slice(0, 8);
-    const suffix = masked || id.length <= 12 ? id : "…" + id.slice(-8);
+    const fallback = /^[\w-]+$/.test(id) ? id.slice(0, 8) : id;
     const details = `  · ${formatRelative(session.modifiedAt)} · ${formatSize(session.sizeBytes)}`;
-    const label = (title ? pc.bold(title) : pc.dim(fallback)) + pc.dim(details);
-    return { session, title, id, suffix, label };
+    return { session, title, id, label: title || fallback, details };
   });
-
-  const groups = new Map<string, typeof choices>();
-  for (const choice of choices) {
-    const row = stripVTControlCharacters(choice.label);
-    const group = groups.get(row) ?? [];
-    group.push(choice);
-    groups.set(row, group);
-  }
-  for (const group of groups.values()) {
-    if (group.length === 1) continue;
-    // Both truncated and redacted IDs can collide. Never reach for the raw ID.
-    const collision = new Set(group.map((choice) => choice.suffix)).size !== group.length;
-    group.forEach((choice, i) => {
-      const suffix = collision ? `${choice.id} #${i + 1}` : choice.suffix;
-      choice.label += pc.dim(` · ${suffix}`);
-    });
-  }
-  return choices;
 }
 
 export async function pickSession(opts: { includeSubagents: boolean; redact: boolean }): Promise<PickResult> {
@@ -105,9 +70,9 @@ export async function pickSession(opts: { includeSubagents: boolean; redact: boo
   const projectChoices = [...byProject.values()].map((sessions) => {
     const path = sessions[0].projectPath;
     const missing = existsSync(path) ? "" : " (missing)";
-    return { sessions, label: pc.cyan(display(path)) + pc.dim(`${missing}  (${sessions.length})`) };
+    return { sessions, label: display(path), details: `${missing}  (${sessions.length})` };
   });
-  const project = await choose("Project", projectChoices);
+  const project = await choose("Project", projectChoices) ?? cancelled();
   await loadSessionTitles(project.sessions, opts.redact);
   const choices = sessionChoices(project.sessions, display);
   let matches: typeof choices;
@@ -124,7 +89,7 @@ export async function pickSession(opts: { includeSubagents: boolean; redact: boo
     if (!matches.length) log.warn("No matches. Try another filter.");
   } while (!matches.length);
 
-  const { session } = await choose("Session", matches);
+  const { session } = await choose("Session", matches) ?? cancelled();
 
   const sub = opts.includeSubagents && await confirm({
     message: "Include sub-agent conversations?",

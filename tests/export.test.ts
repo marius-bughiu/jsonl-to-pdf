@@ -1,8 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawnSync } from "node:child_process";
-import { link, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
+import { link, mkdir, readFile, readdir, realpath, symlink, utimes, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -11,7 +10,7 @@ import { inflateSync } from "node:zlib";
 import { writeExport } from "../src/commands/output.js";
 import { encodeProjectDir } from "../src/discovery/paths.js";
 import { makeTheme } from "../src/render/theme.js";
-import { cliEnv } from "./cli-env.js";
+import { cliDirectory, cliEnv, projectsDir } from "./cli-env.js";
 
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
@@ -19,8 +18,7 @@ const run = promisify(execFile);
 const wrapLegend = "A bent arrow means the previous line of code continues here.";
 
 async function fixture(t: TestContext) {
-  const dir = await mkdtemp(join(tmpdir(), "j2pdf-test-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
+  const dir = await cliDirectory(t);
   for (const id of ["first", "second"]) {
     await writeFile(join(dir, id + ".jsonl"), [
       { type: "ai-title", aiTitle: "Same title" },
@@ -514,7 +512,7 @@ test("standalone Bun exports and font notices work away from node_modules", {
 }, async (t) => {
   const { dir, convert } = await fixture(t);
   const binary = join(dir, process.platform === "win32" ? "j2pdf.exe" : "j2pdf");
-  await run("bun", ["build", "--compile", cli, "--outfile", binary]);
+  await run("bun", ["build", "--compile", cli, "--outfile", binary], { env: cliEnv(dir) });
   const standalone = (...args: string[]) => run(binary, args, {
     cwd: dir, env: cliEnv(dir),
     encoding: "buffer", timeout: 30000,
@@ -1196,12 +1194,12 @@ test("incomplete values fail before discovery or unintended writes", async (t) =
 
 test("list rejects conversion flags and preserves JSON, titles and option termination", async (t) => {
   const { dir, convert } = await fixture(t);
-  const project = join(dir, ".claude", "projects", "demo");
+  const project = join(projectsDir(dir), encodeProjectDir(join(dir, "demo")));
   await mkdir(project, { recursive: true });
   await writeFile(join(project, "demo.jsonl"), await readFile(join(dir, "first.jsonl")));
   for (const option of ["--redact", "--no-thinking", "-o"]) {
     await assert.rejects(convert("list", "--titles", "--json", option), unknownOption("list"));
-    assert.deepEqual((await readdir(dir)).sort(), [".claude", "first.jsonl", "second.jsonl"]);
+    assert.deepEqual((await readdir(dir)).sort(), ["first.jsonl", "second.jsonl"]);
   }
   const titled = await convert("list", "--titles", "--json");
   assert.equal(JSON.parse(titled.stdout.toString())[0].title, "Same title");
@@ -1209,19 +1207,20 @@ test("list rejects conversion flags and preserves JSON, titles and option termin
   assert.equal(JSON.parse(plain.stdout.toString())[0].title, undefined);
 });
 
-async function terminal(dir: string, keys: string[], args: string[], status = 0) {
+async function terminal(dir: string, keys: string[], args: string[], status = 0, size = [100, 24]) {
   const preload = fileURLToPath(new URL("./picker-terminal.cjs", import.meta.url));
   const result = spawnSync(process.execPath, ["--require", preload, "--import", loader, cli, ...args], {
     cwd: dir, encoding: "utf8", timeout: 30000,
     env: { ...cliEnv(dir),
-      TERM: "xterm-256color", NO_COLOR: "1", PICKER_KEYS: JSON.stringify(keys) },
+      TERM: "xterm-256color", NO_COLOR: "1", PICKER_KEYS: JSON.stringify(keys), PICKER_SIZE: JSON.stringify(size) },
   });
   assert.ifError(result.error);
   assert.equal(result.status, status);
   const stats: {
-    prompts: { frame: string; reads: number }[];
-    paths: string[]; peak: number; reads: number;
+    prompts: { frame: string; reads: number; screens: string[][] }[];
+    paths: string[]; peak: number; reads: number; raw: boolean;
   } = JSON.parse(await readFile(join(dir, "terminal.json"), "utf8"));
+  assert.equal(stats.raw, false);
   return { ...stats, stdout: result.stdout, stderr: result.stderr };
 }
 
@@ -1235,6 +1234,118 @@ async function addSession(project: string, id: string, title: string, marker: st
 }
 
 const pick = ["--no-subagents", "--redact", "-o", "selected.pdf"];
+
+const down = "\x1b[B", up = "\x1b[A";
+
+function activeRow(screen: string[]) {
+  const active = screen.filter((line) => line.includes("●"));
+  assert.equal(active.length, 1, screen.join("\n"));
+  return active[0];
+}
+
+for (const size of [[44, 12], [90, 24], [24, 4]]) {
+  test(`picker keeps the selected project and filtered session visible at ${size.join("x")}`, async (t) => {
+    const { dir } = await fixture(t);
+    const projects = ["North", "South", "East", "West", "Hill", "Lake", "Dale", "Grove"];
+    const names = ["Hazel", "Maple", "Aspen", "Birch", "Alder", "Cedar", "Rowan", "Apple"];
+    const prefix = "Weekly review of the synthetic project with a long repeated prefix for the matching sessions on the orchard team ";
+    const paths = projects.map((name) =>
+      join(projectsDir(dir), encodeProjectDir(join(dir, "shared".repeat(12), name))));
+    for (const [p, path] of paths.entries()) {
+      await mkdir(path);
+      const time = 1700000000 - p * 100;
+      await addSession(path, "skip", "Another conversation", "WRONG", time);
+      for (const [i, name] of names.entries()) {
+        await addSession(path, "sample" + i, prefix + name, `ORCHARD${p}TREE${i}`, time - i - 1);
+      }
+    }
+
+    for (const [arrows, steps] of [
+      ["", [0]], [down, [0, 1]], [down.repeat(4) + up, [0, 1, 2, 3, 4, 3]], [up + down + up, [0, 7, 0, 7]],
+    ] as const) {
+      const move = arrows + "\r";
+      const last = steps.at(-1)!;
+      const pdf = last + ".pdf";
+      const result = await terminal(dir, [move, "mAtChInG\r", move], ["--no-subagents", "-o", pdf], 0, size);
+      assert.deepEqual(result.prompts.map((prompt) => prompt.reads), [0, 9, 9]);
+      assert.ok(result.paths.every((path) => path.startsWith(paths[last])));
+      const bytes = await readFile(join(dir, pdf));
+      assert.equal(property(bytes, "Title"), prefix + names[last]);
+      assert.deepEqual(pageLines(bytes).slice(-2), ["USER", `ORCHARD${last}TREE${last}`]);
+      for (const [prompt, labels] of [[2, names], [0, projects]] as const) {
+        const screens = result.prompts[prompt].screens;
+        assert.equal(screens.length, steps.length);
+        for (const [i, screen] of screens.entries()) {
+          assert.ok(activeRow(screen).includes(labels[steps[i]]), screen.join("\n"));
+        }
+      }
+    }
+    for (const keys of [[up + "\x03"], ["\r", "matching\r", up + "\x03"]]) {
+      const cancelled = await terminal(dir, keys, pick, 130, size);
+      assert.equal(cancelled.reads, keys.length === 1 ? 0 : 9);
+      assert.match(activeRow(cancelled.prompts.at(-1)!.screens.at(-1)!), keys.length === 1 ? /Grove/ : /Apple/);
+      assert.match(cancelled.stdout, /Cancelled/);
+      assert.ok(!(await readdir(dir)).includes("selected.pdf"));
+    }
+  });
+}
+
+test("picker distinguishes masked projects and identical masked rows after clipping", async (t) => {
+  const { dir } = await fixture(t);
+  const token = "ghp_" + "Synthetic".repeat(4);
+  for (const p of [0, 1]) {
+    const project = join(projectsDir(dir), encodeProjectDir(join(dir, token + p)));
+    await mkdir(project);
+    for (const i of [0, 1]) {
+      await addSession(project, token + i, "Review ".repeat(12) + token + i, `BODY${p}ITEM${i}`, 1700000000 - p * 10 - i);
+    }
+  }
+  const result = await terminal(dir, [down + "\r", token + "\r", "review\r", down + "\r"], pick, 0, [44, 12]);
+  assert.doesNotMatch(result.stdout + result.stderr, /ghp_|Synthetic|BODY/);
+  assert.match(result.stdout, /No matches/);
+  for (const prompt of [result.prompts[0], result.prompts[3]]) {
+    assert.match(activeRow(prompt.screens[0]), /#1/);
+    assert.match(activeRow(prompt.screens[1]), /#2/);
+  }
+  const pdf = await readFile(join(dir, "selected.pdf"));
+  assert.doesNotMatch(pageText(pdf), /ghp_|Synthetic/);
+  assert.deepEqual(pageLines(pdf).slice(-2), ["USER", "BODY1ITEM1"]);
+});
+
+test("picker preserves wide characters and combining sequences in a short scrolling window", async (t) => {
+  const { dir } = await fixture(t);
+  const path = join(projectsDir(dir), encodeProjectDir(join(dir, "Orchard")));
+  await mkdir(path);
+  const names = ["楓🍁", "柳🌿", "桃🍑", "梨🍐"];
+  for (const [i, name] of names.entries()) {
+    await addSession(path, "tree" + i, "木e\u0301".repeat(32) + name, "TREE" + i, 1700000000 - i);
+  }
+  const tiny = await terminal(dir, ["\r", "\r", up + "\x03"], pick, 130, [12, 1]);
+  assert.match(activeRow(tiny.prompts[2].screens[1]), /梨🍐$/);
+  const result = await terminal(dir, ["\r", "木\r", down.repeat(3) + "\r", "n\r"],
+    ["-o", "tree.pdf"], 0, [24, 3]);
+  for (const [i, screen] of result.prompts[2].screens.entries()) {
+    const row = activeRow(screen);
+    assert.ok(row.endsWith(names[i]), row);
+    assert.doesNotMatch(row, /�|e(?!\u0301)|…\u0301/);
+  }
+  assert.deepEqual(pageLines(await readFile(join(dir, "tree.pdf"))).slice(-2), ["USER", "TREE3"]);
+});
+
+test("picker disambiguates rows that collide only after shortening, even with the same ID tail", async (t) => {
+  const { dir } = await fixture(t);
+  const path = join(projectsDir(dir), encodeProjectDir(join(dir, "Orchard")));
+  await mkdir(path);
+  for (const [i, id] of ["east-12345678", "west-12345678"].entries()) {
+    const title = "Planning ".repeat(6) + i + " shared".repeat(6);
+    await addSession(path, id, title, "ITEM" + i, 1700000000 - i);
+  }
+  const result = await terminal(dir, ["\r", "\r", down + "\r"], pick, 0, [44, 12]);
+  const screens = result.prompts[2].screens;
+  assert.match(activeRow(screens[0]), /east/);
+  assert.match(activeRow(screens[1]), /west/);
+  assert.deepEqual(pageLines(await readFile(join(dir, "selected.pdf"))).slice(-2), ["USER", "ITEM1"]);
+});
 
 const snapshot = '{"type":"file-history-snapshot","messageId":"log"}\n';
 const mixedPrefix = ["system", "file-history-snapshot", "progress", "queue-operation", "progress"]
@@ -1252,8 +1363,8 @@ test("prefixed sessions export from files, stdout, the project picker and --curr
   const { dir, convert } = await fixture(t);
   // The child can inherit an 8.3 Windows temp path while realpath expands
   // the user directory. Use the spelling the CLI sees when it encodes cwd.
-  const { stdout: childCwd } = await run(process.execPath, ["-p", "process.cwd()"], { cwd: dir });
-  const project = join(dir, ".claude", "projects", encodeProjectDir(childCwd.trimEnd()));
+  const { stdout: childCwd } = await run(process.execPath, ["-p", "process.cwd()"], { cwd: dir, env: cliEnv(dir) });
+  const project = join(projectsDir(dir), encodeProjectDir(childCwd.trimEnd()));
   await mkdir(project, { recursive: true });
   for (const n of [0, 4, 5, 12, "mixed"] as const) {
     const file = join(project, "pre" + n + ".jsonl");
@@ -1363,7 +1474,7 @@ test("stdin rejects at either cap without waiting for a newline or EOF", async (
 
 test("picker opens only the chosen project, filters without rereading and exports each duplicate", async (t) => {
   const { dir } = await fixture(t);
-  const projects = [0, 1, 2].map((n) => join(dir, ".claude", "projects", encodeProjectDir(join(dir, "Demo" + n))));
+  const projects = [0, 1, 2].map((n) => join(projectsDir(dir), encodeProjectDir(join(dir, "Demo" + n))));
   for (const [n, project] of projects.entries()) {
     await mkdir(project, { recursive: true });
     for (let i = 0; i < 24; i++) {
@@ -1409,7 +1520,7 @@ test("picker opens only the chosen project, filters without rereading and export
 
 test("picker exports the session with the final title, even when another session used to have it", async (t) => {
   const { dir, convert } = await fixture(t);
-  const project = join(dir, ".claude", "projects", encodeProjectDir(join(dir, "Demo")));
+  const project = join(projectsDir(dir), encodeProjectDir(join(dir, "Demo")));
   await mkdir(project, { recursive: true });
   const sessions = [
     ["alpha", "Rehearsal", "Harbor day"],
@@ -1453,7 +1564,7 @@ test("picker exports the session with the final title, even when another session
 
 test("masked picker filenames follow a renamed session and fall back to its ID without user text", async (t) => {
   const { dir } = await fixture(t);
-  const project = join(dir, ".claude", "projects", encodeProjectDir(join(dir, "Demo")));
+  const project = join(projectsDir(dir), encodeProjectDir(join(dir, "Demo")));
   await mkdir(project, { recursive: true });
   const token = "ghp_" + "Synthetic".repeat(4);
   const id = "stable-" + token;
@@ -1480,7 +1591,7 @@ test("masked picker filenames follow a renamed session and fall back to its ID w
 
 test("picker searches masked labels, distinguishes identical masks and keeps read errors private", async (t) => {
   const { dir } = await fixture(t);
-  const project = join(dir, ".claude", "projects", encodeProjectDir(join(dir, "Demo")));
+  const project = join(projectsDir(dir), encodeProjectDir(join(dir, "Demo")));
   await mkdir(project, { recursive: true });
   const token = "ghp_" + "Synthetic".repeat(3);
   const titleToken = "ghp_" + "Example".repeat(4);
