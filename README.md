@@ -202,7 +202,7 @@ Run `jsonl-to-pdf review --help` or `jsonl-to-pdf convert --help` with the build
 
 Export with [`--toc`](#find-a-turn-on-paper). Open your PDF viewer's **Bookmarks** or **Outline** panel and expand **Table of contents** if needed. Select a numbered role to jump to its heading from anywhere in the PDF. Select **Table of contents** itself to return to the first index page.
 
-Turn bookmarks show only the number and role printed in the index. Numbering starts at 1 after selection and filtering. Nested replies have no bookmarks.
+Turn bookmarks show only the number and role printed in the index. Numbering starts at 1 after selection and filtering. Sub-agent replies have no bookmarks. For a [Codex turn with several messages](#export-visible-codex-cli-messages), expand **1. ASSISTANT** to jump to a specific message.
 
 ### Export visible Codex CLI messages
 
@@ -222,10 +222,14 @@ For an offline example, save these fictional events as `exec.jsonl` in an empty 
 
 ```bash
 jsonl-to-pdf convert exec.jsonl --agent codex-exec -o findings.pdf
-jsonl-to-pdf convert - --agent codex-exec -o from-stdin.pdf < exec.jsonl
+jsonl-to-pdf convert - --agent codex-exec --toc -o from-stdin.pdf < exec.jsonl
 ```
 
-Both PDFs show the two sentences in order under **ASSISTANT**. Only completed `agent_message` text appears, including visible progress updates. Exact replays of a message ID appear once. Reasoning, tool records, images and session metadata are excluded. The adapter requires an explicit file or stdin. Omit `-o` for `codex-exec.pdf` (numbered if taken), or use `-o -` for PDF bytes on stdout.
+Both PDFs show one **ASSISTANT** turn. **Message 1** introduces the progress update and **Message 2** introduces the reply. With `--toc`, each message has a linked row and a bookmark under **1. ASSISTANT**, even when both start on the same page. A turn with just one message keeps the usual assistant heading and needs no extra entry.
+
+Only completed `agent_message` text appears, in order of first completion. Exact replays of a message ID appear once. Identical text with different IDs appears separately. The PDF omits item IDs, reasoning, tool records, images and session metadata.
+
+The adapter requires an explicit file or stdin. Omit `-o` for `codex-exec.pdf` (numbered if taken), or use `-o -` for PDF bytes on stdout.
 
 If usable text remains, malformed JSON and invalid messages cause one **Incomplete import** warning and a notice on the PDF. The converter exits with code 4 before output if the run failed, has missing or repeated boundaries, mixes formats, contains conflicting messages for one ID or has no usable messages.
 

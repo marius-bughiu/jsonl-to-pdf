@@ -25,9 +25,9 @@ export interface RenderOptions {
 
 const COMPACT_TOOL_LINES = 30;
 
-function rolePill(
+function drawHeading(
   doc: Doc, theme: Theme, role: Turn["role"], indent: number,
-  timeHeight: number, firstHeight: number, contents?: Contents,
+  timeHeight: number, firstHeight: number, contents?: Contents, messageNumber?: number,
 ): number {
   const palette = theme.palette;
   const label = role.toUpperCase() as Uppercase<Turn["role"]>;
@@ -44,15 +44,25 @@ function rolePill(
   // If the leading whitespace cannot fit on a fresh page, keep just the heading and time together.
   ensureSpace(doc, theme, needed <= theme.page.height - theme.page.margin * 2 ? needed : heading);
   // Only now do we know which page will contain the heading.
-  const text = contents ? contents.record(label) : label;
-  const w = doc.widthOfString(text) + 12;
-  const x = theme.page.margin + indent;
+  let x = theme.page.margin + indent;
   const y = doc.y;
-  doc.save();
-  doc.roundedRect(x, y, w, h, 3).fillOpacity(0.12).fill(fg).fillOpacity(1);
-  doc.restore();
-  doc.font(fonts.bodyBold).fontSize(theme.fontSize.small).fillColor(fg);
-  doc.text(text, x + 6, y + 3, { lineBreak: false, destination: contents ? text : undefined });
+  // Share the first heading line with the role so it costs no extra body space.
+  if (!messageNumber || messageNumber === 1) {
+    const text = contents ? contents.record(label) : label;
+    const w = doc.widthOfString(text) + 12;
+    doc.save();
+    doc.roundedRect(x, y, w, h, 3).fillOpacity(0.12).fill(fg).fillOpacity(1);
+    doc.restore();
+    doc.font(fonts.bodyBold).fontSize(theme.fontSize.small).fillColor(fg);
+    doc.text(text, x + 6, y + 3, { lineBreak: false, destination: contents ? text : undefined });
+    x += w + 8;
+  }
+  if (messageNumber) {
+    const text = `Message ${messageNumber}`;
+    contents?.recordMessage(text);
+    doc.fontSize(theme.fontSize.body).fillColor(palette.accent)
+      .text(text, x, y + 2, { lineBreak: false, destination: contents ? text : undefined });
+  }
   doc.y = y + h + 4;
   return y;
 }
@@ -221,6 +231,7 @@ export function renderBlocks(
   role?: Turn["role"],
   timestamp?: string,
   contents?: Contents,
+  messageNumber?: number,
 ): void {
   const indent = subagentIndent(theme, depth);
   const styles = styleFor(theme);
@@ -253,7 +264,7 @@ export function renderBlocks(
       ? layoutText(doc, theme, plain, { ...styles.bodyMuted, font: "bodyItalic" }, formatTs(timestamp))
       : undefined;
     const gaps = leading.reduce((sum, block) => sum + block.height + theme.spacing.paragraph, 0);
-    startY = rolePill(doc, theme, pendingRole, indent, time?.height ?? 0, gaps + firstHeight, contents);
+    startY = drawHeading(doc, theme, pendingRole, indent, time?.height ?? 0, gaps + firstHeight, contents, messageNumber);
     pendingRole = undefined;
     time?.draw();
     for (const block of leading) {
@@ -445,11 +456,21 @@ export function renderConversation(
   conv: NormalizedConversation,
   opts: RenderOptions,
 ): void {
-  const contents = opts.toc ? reserveContents(doc, theme, conv) : undefined;
+  // Count completed messages before a fenced snippet can split one into several blocks.
+  const [first] = conv.turns;
+  const messageCount = conv.turns.length === 1 && first.messagePerBlock && first.blocks.length > 1
+    ? first.blocks.length : 0;
+  const contents = opts.toc ? reserveContents(doc, theme, conv, messageCount) : undefined;
   renderCover(doc, theme, conv);
 
   for (const turn of conv.turns) {
-    renderBlocks(doc, theme, turn.blocks, opts, 0, turn.role, turn.timestamp, contents);
+    if (messageCount) {
+      for (const [i, block] of turn.blocks.entries()) {
+        renderBlocks(doc, theme, [block], opts, 0, turn.role, turn.timestamp, contents, i + 1);
+      }
+    } else {
+      renderBlocks(doc, theme, turn.blocks, opts, 0, turn.role, turn.timestamp, contents);
+    }
     hrule(doc, theme, theme.palette.rule, 4);
   }
 
