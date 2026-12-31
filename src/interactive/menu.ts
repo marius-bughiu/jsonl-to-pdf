@@ -4,6 +4,7 @@ import pc from "picocolors";
 interface Choice {
   label: string;
   details: string;
+  compactDetails?: string;
   id?: string;
 }
 
@@ -47,16 +48,19 @@ function fit(text: string, width: number) {
 function labels(choices: Choice[], width: number) {
   if (width < 3) return choices.map((_, i) => String(i + 1).slice(-width));
   const groups = new Map<string, number[]>();
-  const rows = choices.map(({ label, details }, i) => {
+  const rows = choices.map(({ label, details, compactDetails }, i) => {
     // Drop secondary metadata before squeezing a long title or path.
     const room = width - details.length;
-    const name = fit(label, room);
-    const showDetails = room >= 18 || (room >= 0 && name === label);
-    const row = showDetails ? name + details : fit(label, width);
+    let name = fit(label, room);
+    if (room < 18 && (room < 0 || name !== label)) {
+      details = compactDetails && width >= compactDetails.length + 8 ? compactDetails : "";
+      name = fit(label, width - details.length);
+    }
+    const row = name + details;
     const group = groups.get(row) ?? [];
     group.push(i);
     groups.set(row, group);
-    return showDetails ? name + pc.dim(details) : row;
+    return details ? name + pc.dim(details) : row;
   });
 
   // Shortening can create new collisions. Only use already-masked suffixes.
