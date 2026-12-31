@@ -149,7 +149,7 @@ interface OpenedImage {
   orientation?: number;
 }
 
-function drawImage(doc: Doc, theme: Theme, data: Buffer, box: Box): void {
+function drawImage(doc: Doc, theme: Theme, data: Buffer, box: Box, startTurn: (height: number) => void): void {
   const images = doc as Doc & {
     openImage(data: Buffer): OpenedImage;
     image(src: OpenedImage, x: number, y: number, options: { height: number }): Doc;
@@ -164,7 +164,9 @@ function drawImage(doc: Doc, theme: Theme, data: Buffer, box: Box): void {
   // PDFKit swaps the displayed axes for EXIF orientations 5–8.
   const aspect = orientation > 4 ? height / width : width / height;
   const fittedHeight = Math.min(320, maxWidth / aspect);
-  ensureSpace(doc, theme, fittedHeight + theme.spacing.paragraph, box.beforePageBreak);
+  const needed = fittedHeight + theme.spacing.paragraph;
+  startTurn(needed);
+  ensureSpace(doc, theme, needed, box.beforePageBreak);
   const top = doc.y;
   images.image(image, box.x, top, { height: fittedHeight });
   // PDFKit can move the cursor for some orientations. The attachment's
@@ -283,7 +285,8 @@ export function renderBlocks(
       continue;
     }
 
-    startTurn(lineHeight(styles.body));
+    // Results and images need their first box measured before placing a heading.
+    if (block.kind !== "toolResult" && block.kind !== "attachment") startTurn(lineHeight(styles.body));
     switch (block.kind) {
       case "toolCall": {
         const number = block.callNumber ? ` · #${block.callNumber}` : "";
@@ -306,18 +309,13 @@ export function renderBlocks(
       case "toolResult": {
         const title = block.isError ? "Result (error)" : "Result";
         const number = block.callNumber ? ` · #${block.callNumber}` : "";
+        const output = layoutText(doc, theme, padded, block.isError ? styles.toolError : styles.toolBody,
+          maybeTrim(block.output || "(empty)", opts.compact), "toolResult");
+        startTurn(lineHeight(styles.toolHeader) + 2 + (output.firstVisibleHeight ?? output.height));
         flowProse(doc, theme, plain,
           { ...styles.toolHeader, color: theme.palette.muted }, title + number);
         spacer(doc, theme, 2);
-        const text = block.output || "(empty)";
-        flowCode(
-          doc,
-          theme,
-          padded,
-          block.isError ? styles.toolError : styles.toolBody,
-          maybeTrim(text, opts.compact),
-          "toolResult",
-        );
+        output.draw();
         spacer(doc, theme, theme.spacing.paragraph);
         break;
       }
@@ -328,8 +326,9 @@ export function renderBlocks(
               typeof block.data === "string"
                 ? Buffer.from(block.data, "base64")
                 : Buffer.from(block.data);
-            drawImage(doc, theme, buf, plain);
+            drawImage(doc, theme, buf, plain, startTurn);
           } catch {
+            startTurn(lineHeight(styles.bodyMuted));
             flowProse(
               doc,
               theme,
@@ -339,6 +338,7 @@ export function renderBlocks(
             );
           }
         } else {
+          startTurn(lineHeight(styles.bodyMuted));
           flowProse(
             doc,
             theme,

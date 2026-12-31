@@ -2225,6 +2225,85 @@ function result(tool_use_id: string, content: string, is_error = false) {
   return { type: "tool_result", tool_use_id, content, is_error };
 }
 
+test("mixed user messages number visible role changes after tool exclusion", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const text = (value: string) => ({ type: "text", text: value });
+  await writeFile(join(dir, "mixed.jsonl"), [
+    message("user", "Start"),
+    message("assistant", [text("Checking"), tool("a", "Read"), tool("b", "Find")]),
+    message("user", [
+      text("Before"), result("a", "First"), text("Between"), result("b", "Second", true), text("After"),
+    ]),
+  ].join("\n"));
+  const flags = ["--toc", "-o", "-"];
+  const full = await convert("mixed.jsonl", ...flags);
+  const roles = ["USER", "ASSISTANT", "USER", "SYSTEM", "USER", "SYSTEM", "USER"];
+  const body = checkContents(full.stdout, roles);
+  assert.deepEqual(body[0].lines.slice(2, -1).map((l) => l.text), [
+    "1. USER", "Start", "2. ASSISTANT", "Checking", "Tool: Read", "Tool: Find",
+    "3. USER", "Before", "4. SYSTEM", "Result", "First", "5. USER", "Between",
+    "6. SYSTEM", "Result (error)", "Second", "7. USER", "After",
+  ]);
+  const partial = await convert("mixed.jsonl", "--exclude-tool=Read", ...flags);
+  checkContents(partial.stdout, ["USER", "ASSISTANT", "USER", "SYSTEM", "USER"]);
+  assert.match(pageText(partial.stdout), /turns: 5.*3\. USERBeforeBetween4\. SYSTEMResult \(error\)Second5\. USERAfter/);
+  assert.doesNotMatch(pageText(partial.stdout), /Read|First/);
+
+  await convert("review", "mixed.jsonl", "--turns", "3..3", "--toc", "-o", "excerpt.pdf");
+  const excerpt = await readFile(join(dir, "excerpt.pdf"));
+  const [selected] = checkContents(excerpt, ["USER"]);
+  assert.deepEqual(selected.lines.slice(0, -1).map((l) => l.text), [
+    "Conversation excerpt", "turns: 1", "1. USER", "Before", "Between", "After",
+  ]);
+});
+
+test("a fenced user follow-up takes its heading and bookmark to the next page", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const prefix = "x".repeat(83);
+  await writeFile(join(dir, "followup.jsonl"), [
+    JSON.stringify({ type: "ai-title", aiTitle: "Follow-up" }),
+    message("assistant", [tool("a", "Read")]),
+    message("user", [
+      result("a", "row\n".repeat(39) + "End of result"),
+      { type: "text", text: "```txt\n" + prefix + "tail\n```" },
+    ]),
+  ].join("\n"));
+  const { stdout } = await convert("followup.jsonl", "--toc", "-o", "-");
+  const body = checkContents(stdout, ["ASSISTANT", "SYSTEM", "USER"]);
+  assert.equal(body.length, 2);
+  assert.equal(body[0].lines.at(-2)!.text, "End of result");
+  assert.deepEqual(body[1].lines.slice(0, 4).map((l) => l.text), ["3. USER", "txt", prefix, "tail"]);
+  assert.deepEqual(markedCode(body), ["tail"]);
+});
+
+test("mixed message bookmarks stay with the result or user image that starts a turn", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const source = join(dir, "page.jsonl");
+  async function render(blocks: unknown[], roles: string[]) {
+    await writeFile(source, [
+      JSON.stringify({ type: "ai-title", aiTitle: "Page boundary" }),
+      message("assistant", [tool("a", "Read")]), message("user", blocks),
+    ].join("\n"));
+    const { stdout } = await convert(source, "--toc", "-o", "-");
+    const body = checkContents(stdout, ["ASSISTANT", ...roles]);
+    assert.equal(body.length, 2);
+    return body[1];
+  }
+  const resultPage = await render([
+    { type: "text", text: "row\n".repeat(36) + "Before" }, result("a", "Output"),
+  ], ["USER", "SYSTEM"]);
+  assert.deepEqual(resultPage.lines.slice(0, -1).map((l) => l.text), ["3. SYSTEM", "Result", "Output"]);
+
+  const imagePage = await render([
+    result("a", "row\n".repeat(30)), wide, { type: "text", text: "Caption" },
+  ], ["SYSTEM", "USER"]);
+  assert.deepEqual(imagePage.lines.slice(0, -1).map((l) => l.text), ["3. USER", "Caption"]);
+  assert.equal(imagePage.images.length, 1);
+  const { top, height } = imagePage.images[0];
+  const pageHeight = makeTheme(false).page.height;
+  assert.ok(pageHeight - imagePage.lines[0].y < top && top + height < pageHeight - imagePage.lines[1].y);
+});
+
 test("--exclude-tool pairs original IDs before masking, preserves siblings and indexes visible turns", async (t) => {
   const { dir, convert } = await fixture(t);
   const a = "ghp_" + "A".repeat(26);
@@ -2284,7 +2363,9 @@ test("--exclude-tool uses each child's IDs and omits only the matched launcher's
   const kept = await child(parent, "map", "Map", "");
   await writeFile(kept + ".jsonl", [
     message("assistant", [tool("a", "Read"), tool("b", "Bash"), { ...task("c", "Hill"), name: "Agent" }]),
-    message("user", [result("a", "KEEPCHILD"), result("b", "DROPINNER", true)]),
+    JSON.stringify({ type: "user", isSidechain: true, agentId: "map", message: { role: "user", content: [
+      result("a", "KEEPCHILD"), { type: "text", text: "Child prompt" }, result("b", "DROPINNER", true),
+    ] } }),
   ].join("\n"));
   await child(kept, "hill", "Hill", "KEEPGRANDCHILD");
 
@@ -2295,6 +2376,7 @@ test("--exclude-tool uses each child's IDs and omits only the matched launcher's
     const text = pageText(stdout);
     assert.doesNotMatch(text, /DROP|Trip|Island|Tool: Task|Tool: Bash|Unassigned/);
     assert.match(text, /3 calls.*3 results.*1 sub-agent/);
+    assert.match(text, /SYSTEMResultKEEPCHILDUSERChild prompt/);
     for (const marker of ["KEEPCHILD", "KEEPAGENT", "KEEPGRANDCHILD"]) {
       assert.equal(text.split(marker).length, 2);
     }

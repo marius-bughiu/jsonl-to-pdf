@@ -136,6 +136,10 @@ Save this fictional log as `garden.jsonl`. The last message contains a tool resu
 {"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"Near the gate."},{"type":"text","text":"Mark it in blue."}]}}
 ```
 
+With `jsonl-to-pdf convert garden.jsonl --toc`, “Near the gate.” appears under **3. SYSTEM** and “Mark it in blue.” under **4. USER**. Each heading has its own index entry and bookmark.
+
+Full exports keep blocks in order. Within a user message, a new heading starts whenever the visible content switches between tool results (**SYSTEM**) and user text or images (**USER**). Text inside a result stays with the result. If `--exclude-tool` removes a result between two user comments, both comments share one heading. In `review --turns`, the text of that message still counts as one turn.
+
 ```bash
 jsonl-to-pdf convert garden.jsonl --only user --no-subagents -o prompts.pdf
 jsonl-to-pdf convert - --only assistant --toc -o calls.pdf < garden.jsonl
