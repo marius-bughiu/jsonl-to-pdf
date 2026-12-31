@@ -33,7 +33,7 @@ interface ClaudeMessage {
   model?: string;
 }
 
-interface ClaudeLine {
+export interface ClaudeLine {
   type?: string;
   uuid?: string;
   parentUuid?: string | null;
@@ -49,6 +49,42 @@ interface ClaudeLine {
   permissionMode?: string;
   attachment?: { type?: string; content?: unknown };
   agentId?: string;
+}
+
+// Titles can be appended at any point in a session. Discovery and full
+// exports must resolve the same records, independently of agent detection.
+export class ClaudeTitle {
+  private latest?: string;
+  firstUserMessage?: string;
+
+  observe(record: ClaudeLine) {
+    if (record.type === "ai-title") {
+      const title = typeof record.aiTitle === "string" && record.aiTitle.trim();
+      if (title) this.latest = title;
+      return;
+    }
+    if (this.firstUserMessage || record.isSidechain || record.message?.role !== "user") return;
+    const content = record.message.content;
+    if (typeof content === "string") {
+      this.firstUserMessage = content.trim() || undefined;
+    } else if (Array.isArray(content)) {
+      for (const block of content) {
+        if (block?.type !== "text" || typeof block.text !== "string") continue;
+        const text = block.text.trim();
+        if (!text) continue;
+        this.firstUserMessage = text;
+        break;
+      }
+    }
+  }
+
+  resolve(mask = false) {
+    const display = (text: string) => mask ? redact(text) : text;
+    // Mask the whole value before shortening a fallback, even across the cutoff.
+    if (this.latest) return display(this.latest);
+    if (this.firstUserMessage) return truncate(display(this.firstUserMessage), 100);
+    return undefined;
+  }
 }
 
 export const claudeCodeAdapter: Adapter = {
@@ -268,8 +304,7 @@ async function loadClaudeCode(
   let cwd: string | undefined;
   let gitBranch: string | undefined;
   let model: string | undefined;
-  let aiTitle: string | undefined;
-  let firstUserText: string | undefined;
+  const title = new ClaudeTitle();
   let startedAt: string | undefined;
   let endedAt: string | undefined;
 
@@ -347,10 +382,8 @@ async function loadClaudeCode(
       endedAt = timestamp;
     }
 
-    if (v.type === "ai-title" && typeof v.aiTitle === "string") {
-      aiTitle = scrub(v.aiTitle);
-      continue;
-    }
+    if (!review && !opts.only) title.observe(v);
+    if (v.type === "ai-title") continue;
     if (v.type === "permission-mode" && v.permissionMode) {
       turns.push({
         role: "system",
@@ -463,7 +496,6 @@ async function loadClaudeCode(
             if (cb.text.trim()) {
               const text = scrub(cb.text);
               blocks.push({ kind: "text", text });
-              if (!firstUserText && !v.isSidechain) firstUserText = text;
             }
           } else if (cb?.type === "image" && cb.source?.data) {
             if (review) continue;
@@ -479,7 +511,6 @@ async function loadClaudeCode(
       } else if (typeof msg.content === "string" && msg.content.trim()) {
         const text = scrub(msg.content);
         blocks.push({ kind: "text", text });
-        if (!firstUserText && !v.isSidechain) firstUserText = text;
       }
       if (blocks.length > 0) {
         turns.push({ role: "user", blocks, timestamp, uuid });
@@ -537,12 +568,9 @@ async function loadClaudeCode(
     return source.filtered;
   }
 
-  const title =
-    aiTitle ?? (firstUserText ? truncate(firstUserText, 100) : displayId);
-
   return {
     id: displayId,
-    title,
+    title: title.resolve(doRedact) ?? displayId,
     agent: "claude-code",
     cwd,
     gitBranch,
