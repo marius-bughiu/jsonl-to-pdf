@@ -11,6 +11,7 @@ import { inflateSync } from "node:zlib";
 import { writeExport } from "../src/commands/output.js";
 import { encodeProjectDir } from "../src/discovery/paths.js";
 import { makeTheme } from "../src/render/theme.js";
+import { cliEnv } from "./cli-env.js";
 
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
@@ -28,7 +29,7 @@ async function fixture(t: TestContext) {
   }
   const convert = (...args: string[]) => run(process.execPath, ["--import", loader, cli, ...args], {
     cwd: dir,
-    env: { ...process.env, HOME: dir, USERPROFILE: dir, CLAUDE_CONFIG_DIR: dir },
+    env: cliEnv(dir),
     encoding: "buffer",
     timeout: 30000,
   });
@@ -515,7 +516,7 @@ test("standalone Bun exports and font notices work away from node_modules", {
   const binary = join(dir, process.platform === "win32" ? "j2pdf.exe" : "j2pdf");
   await run("bun", ["build", "--compile", cli, "--outfile", binary]);
   const standalone = (...args: string[]) => run(binary, args, {
-    cwd: dir, env: { ...process.env, HOME: dir, USERPROFILE: dir, CLAUDE_CONFIG_DIR: dir },
+    cwd: dir, env: cliEnv(dir),
     encoding: "buffer", timeout: 30000,
   });
   assert.deepEqual((await standalone("--font-licenses")).stdout, (await convert("--font-licenses")).stdout);
@@ -1212,7 +1213,7 @@ async function terminal(dir: string, keys: string[], args: string[], status = 0)
   const preload = fileURLToPath(new URL("./picker-terminal.cjs", import.meta.url));
   const result = spawnSync(process.execPath, ["--require", preload, "--import", loader, cli, ...args], {
     cwd: dir, encoding: "utf8", timeout: 30000,
-    env: { ...process.env, HOME: dir, USERPROFILE: dir, CLAUDE_CONFIG_DIR: join(dir, ".claude"),
+    env: { ...cliEnv(dir),
       TERM: "xterm-256color", NO_COLOR: "1", PICKER_KEYS: JSON.stringify(keys) },
   });
   assert.ifError(result.error);
@@ -1376,7 +1377,7 @@ test("picker opens only the chosen project, filters without rereading and export
   const titled = await terminal(dir, [], ["list", "--titles", "--json"]);
   assert.equal(plain.reads, 0);
   assert.equal(titled.paths.length, 72);
-  assert.deepEqual(JSON.parse(titled.stdout).map(({ title, ...rest }) => {
+  assert.deepEqual(JSON.parse(titled.stdout).map(({ title, ...rest }: { title?: string }) => {
     assert.ok(title);
     return rest;
   }), JSON.parse(plain.stdout));
@@ -1403,6 +1404,77 @@ test("picker opens only the chosen project, filters without rereading and export
     assert.doesNotMatch(result.stdout, /undefined/);
     assert.match(result.prompts[2].frame, /Daily review.*sample000.*\n.*Daily review.*sample001.*\n.*Topic 023/);
     assert.deepEqual(pageText(await readFile(join(dir, pdf))).match(/MARKER--P\d-J\d{3}/g), ["MARKER--P0-J00" + i]);
+  }
+});
+
+test("picker exports the session with the final title, even when another session used to have it", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const project = join(dir, ".claude", "projects", encodeProjectDir(join(dir, "Demo")));
+  await mkdir(project, { recursive: true });
+  const sessions = [
+    ["alpha", "Rehearsal", "Harbor day"],
+    ["bravo", "Harbor day", "Night shift"],
+    ["charlie", "", "Late arrival"],
+  ];
+  const markers = (id: string) => Array.from({ length: 100 }, (_, i) => id + "MARK" + i);
+  for (const [id, initial, final] of sessions) {
+    const records = markers(id).map((text) => message("user", text));
+    if (initial) records.unshift(JSON.stringify({ type: "ai-title", aiTitle: initial }));
+    records.push(JSON.stringify({ type: "ai-title", aiTitle: final }));
+    await writeFile(join(project, id + ".jsonl"), records.join("\r\n"));
+  }
+
+  const result = await terminal(dir, ["\r", "hARbor\r", "\r"], ["--no-subagents"]);
+  const pdf = await readFile(join(dir, "Harbor_day.pdf"));
+  const text = pageText(pdf);
+  assert.deepEqual(text.match(/[a-z]+MARK\d+/g), markers("alpha"));
+  assert.equal(property(pdf, "Title"), "Harbor day");
+  assert.match(text, /^Harbor day/);
+  assert.doesNotMatch(text, /Rehearsal|Night shift|Late arrival/);
+  assert.match(result.prompts[2].frame, /Harbor day/);
+  assert.equal(result.prompts[2].frame.match(/[●○]/g)?.length, 1);
+  assert.deepEqual(result.prompts.map((p) => p.reads), [0, 3, 3]);
+
+  const rows: { sessionId: string; title?: string }[] =
+    JSON.parse((await convert("list", "--titles", "--json")).stdout.toString());
+  for (const [id, , title] of sessions) {
+    assert.equal(rows.find((row) => row.sessionId === id)?.title, title);
+  }
+  const table = (await convert("list", "--titles")).stdout.toString();
+  assert.doesNotMatch(table, /Rehearsal|MARK/);
+  for (const [, , title] of sessions) assert.ok(table.includes(title));
+
+  const retry = await terminal(dir, ["\r", "Rehearsal\r", "alpha\r", "\r"], pick);
+  assert.deepEqual(retry.prompts.map((p) => p.reads), [0, 3, 3, 3]);
+  assert.match(retry.stdout, /No matches/);
+  assert.match(retry.prompts[3].frame, /Harbor day/);
+  assert.deepEqual(await readFile(join(dir, "selected.pdf")), pdf);
+});
+
+test("masked picker filenames follow a renamed session and fall back to its ID without user text", async (t) => {
+  const { dir } = await fixture(t);
+  const project = join(dir, ".claude", "projects", encodeProjectDir(join(dir, "Demo")));
+  await mkdir(project, { recursive: true });
+  const token = "ghp_" + "Synthetic".repeat(4);
+  const id = "stable-" + token;
+  const path = join(project, id + ".jsonl");
+  const title = (aiTitle: string) => JSON.stringify({ type: "ai-title", aiTitle });
+  for (const renamed of [true, false]) {
+    const records = [message("assistant", "BODYMARK")];
+    if (renamed) records.push(title("Obsolete"), snapshot.repeat(90), title("Plan " + token));
+    records.push(title(" \t "));
+    await writeFile(path, records.join("\n"));
+    const label = (renamed ? "Plan " : "stable-") + "[redacted:github-token]";
+    const filename = (renamed ? "Plan_" : "stable-") + "[redactedgithub-token].pdf";
+    const result = await terminal(dir, ["\r", token + "\r", "stable\r", "\r"], ["--no-subagents", "--redact"]);
+    assert.match(result.stdout, /No matches/);
+    assert.ok(result.prompts[3].frame.includes(label));
+    const pdf = await readFile(join(dir, filename));
+    const text = pageText(pdf);
+    assert.equal(property(pdf, "Title"), label);
+    assert.ok(text.startsWith(label));
+    assert.match(text, /BODYMARK/);
+    assert.doesNotMatch(result.stdout + result.stderr + text, /Obsolete|ghp_|Synthetic/);
   }
 });
 

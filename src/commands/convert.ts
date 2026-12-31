@@ -100,7 +100,6 @@ export const convertCommand = defineCommand({
   async run({ args }) {
     let filePath: string | undefined =
       typeof args.file === "string" ? args.file : undefined;
-    let defaultName: string | undefined;
     const doRedact = Boolean(args.redact);
     const display = (s: string) => doRedact ? redact(s) : s;
     const mode = args["subagents-mode"] ?? "inline";
@@ -161,7 +160,6 @@ export const convertCommand = defineCommand({
       const picked = await pickSession({ includeSubagents, redact: doRedact });
       filePath = picked.session.filePath;
       includeSubagents = picked.includeSubagents;
-      defaultName = sanitizeFilename(display(picked.session.title ?? picked.session.sessionId));
     }
 
     const input = filePath ? resolve(filePath) : new StreamInput(process.stdin);
@@ -233,7 +231,7 @@ export const convertCommand = defineCommand({
       return;
     }
 
-    const title = defaultName ?? sanitizeFilename(conv.title ?? conv.id);
+    const title = sanitizeFilename(conv.title ?? conv.id);
     log.info("Rendering PDF…");
     const out = await writeExport(args.output, title, render).catch((error: NodeJS.ErrnoException) => {
       if (error.code === "EEXIST") {

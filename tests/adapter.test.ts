@@ -9,7 +9,7 @@ import { StreamInput } from "../src/parser/jsonl-stream.js";
 import { claudeCodeAdapter } from "../src/adapters/claude-code.js";
 import { detectAdapter, getAdapter } from "../src/adapters/registry.js";
 import { selectReviewTurns } from "../src/commands/review.js";
-import { deriveTitle } from "../src/discovery/sessions.js";
+import { deriveTitle, listSessions } from "../src/discovery/sessions.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixturePath = join(here, "fixtures", "simple", "session.jsonl");
@@ -279,6 +279,52 @@ test("redaction links each child by its original description and preserves colli
   }
 });
 
+test("discovery and export use the last nonblank title through EOF, ignoring damaged records", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "j2pdf-titles-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "stable-id.jsonl");
+  const title = (aiTitle: unknown) => JSON.stringify({ type: "ai-title", aiTitle });
+  const token = "ghp_" + "Synthetic".repeat(4);
+  const latest = "Report " + token;
+  await writeFile(path, [
+    title("Draft"), title("Update"), '{"type":"user","message":{"role":"user","content":"Prompt"}}',
+    ('{"type":"progress","data":"' + "x".repeat(1024) + '"}\n').repeat(400),
+    title(latest), title(""), title(" \t\n"), title(null), title(42), title(["Invalid"]),
+    '{"type":"progress","aiTitle":"Nested"}', '{"type":"ai-title","aiTitle":"Partial"',
+  ].join("\n"));
+  for (const redact of [false, true]) {
+    const expected = redact ? "Report [redacted:github-token]" : latest;
+    const conv = await claudeCodeAdapter.load(path, { redact });
+    assert.equal(conv.title, expected);
+    assert.equal((await deriveTitle(path, redact)).title, expected);
+    assert.equal(conv.importLoss?.malformedLines, 1);
+  }
+});
+
+test("title fallback uses the first nonblank main user text and keeps summaries small", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "j2pdf-titles-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = join(root, "demo");
+  await mkdir(project);
+  const path = join(project, "stable-id.jsonl");
+  const text = "Start " + "x".repeat(1024 * 512);
+  const records = [
+    { type: "ai-title", aiTitle: " \n " },
+    { type: "user", isSidechain: true, message: { role: "user", content: "Child" } },
+    { type: "user", message: { role: "user", content: [
+      null, { type: "text", text: " " }, { type: "tool_result", content: "Tool" },
+      { type: "text", text }, { type: "text", text: "Other" },
+    ] } },
+    { type: "user", message: { role: "user", content: "Later" } },
+  ];
+  await writeFile(path, records.map((r) => JSON.stringify(r)).join("\n"));
+  const [session] = await listSessions({ root, withTitles: true });
+  assert.equal(session.title, text.slice(0, 99) + "…");
+  assert.equal(session.title, (await claudeCodeAdapter.load(path)).title);
+  assert.equal(session.sessionId, "stable-id");
+  assert.ok(JSON.stringify(session).length < 2048);
+});
+
 test("redaction happens before shortening picker titles, fallback titles and attachment text", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "j2pdf-titles-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
@@ -292,7 +338,7 @@ test("redaction happens before shortening picker titles, fallback titles and att
   ].map((line) => JSON.stringify(line)).join("\n"));
   const picker = await deriveTitle(path, true);
   const conv = await claudeCodeAdapter.load(path, { redact: true });
-  assert.match(picker.title!, /\[redac/);
+  assert.equal(picker.title, conv.title);
   assert.match(conv.title!, /\[redacted:github-token\]/);
   assert.doesNotMatch(JSON.stringify([conv, picker]), /ghp_/);
   assert.equal((await deriveTitle(path)).firstUserMessage, message.content);

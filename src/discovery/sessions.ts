@@ -1,6 +1,7 @@
 import { readdir, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { basename, join } from "node:path";
+import { ClaudeTitle, type ClaudeLine } from "../adapters/claude-code.js";
 import { readJsonlLines } from "../parser/jsonl-stream.js";
 import { redact } from "../utils/redact.js";
 import {
@@ -18,71 +19,23 @@ export interface SessionSummary {
   sizeBytes: number;
   modifiedAt: Date;
   title?: string;
-  firstUserMessage?: string;
 }
 
-interface ClaudeLine {
-  type?: string;
-  aiTitle?: string;
-  message?: { role?: string; content?: unknown };
-  isSidechain?: boolean;
+async function scanTitle(filePath: string) {
+  const title = new ClaudeTitle();
+  for await (const { value } of readJsonlLines<ClaudeLine>(filePath)) {
+    if (value !== null) title.observe(value);
+  }
+  return title;
 }
 
-const TITLE_SCAN_LIMIT = 80; // lines
-
-async function deriveTitle(filePath: string, redactTitles = false): Promise<{
-  title?: string;
-  firstUserMessage?: string;
-}> {
-  let aiTitle: string | undefined;
-  let firstUser: string | undefined;
-  let scanned = 0;
-  for await (const line of readJsonlLines<ClaudeLine>(filePath)) {
-    if (line.value === null) continue;
-    const v = line.value;
-    if (v.type === "ai-title" && typeof v.aiTitle === "string" && !aiTitle) {
-      aiTitle = v.aiTitle;
-    }
-    if (
-      v.type === "user" &&
-      v.message?.role === "user" &&
-      !v.isSidechain &&
-      !firstUser
-    ) {
-      const c = v.message.content;
-      if (typeof c === "string" && c.trim()) {
-        firstUser = c.trim();
-      } else if (Array.isArray(c)) {
-        for (const block of c) {
-          if (
-            block &&
-            typeof block === "object" &&
-            (block as { type?: string }).type === "text" &&
-            typeof (block as { text?: string }).text === "string"
-          ) {
-            firstUser = (block as { text: string }).text.trim();
-            break;
-          }
-        }
-      }
-    }
-    if (++scanned >= TITLE_SCAN_LIMIT && (aiTitle || firstUser)) break;
-    if (scanned >= TITLE_SCAN_LIMIT * 4) break;
-  }
-  // Match against the full value before shortening it for the picker.
-  if (redactTitles) {
-    if (aiTitle) aiTitle = redact(aiTitle);
-    if (firstUser) firstUser = redact(firstUser);
-  }
+export async function deriveTitle(filePath: string, redactTitles = false) {
+  const title = await scanTitle(filePath);
+  const first = title.firstUserMessage;
   return {
-    title: aiTitle ?? (firstUser ? truncate(firstUser, 80) : undefined),
-    firstUserMessage: firstUser,
+    title: title.resolve(redactTitles),
+    firstUserMessage: redactTitles && first ? redact(first) : first,
   };
-}
-
-function truncate(s: string, n: number): string {
-  if (s.length <= n) return s;
-  return s.slice(0, n - 1) + "…";
 }
 
 export async function listSessions(opts?: {
@@ -139,15 +92,15 @@ export async function loadSessionTitles(sessions: SessionSummary[], redactTitles
     const batch = sessions.slice(i, i + TITLE_CONCURRENCY);
     await Promise.all(batch.map(async (session) => {
       try {
-        Object.assign(session, await deriveTitle(session.filePath, redactTitles));
+        const title = (await scanTitle(session.filePath)).resolve(redactTitles);
+        // A short slice can otherwise keep a multi-megabyte JSONL line alive.
+        session.title = title && Buffer.from(title, "utf16le").toString("utf16le");
       } catch {
         // Keep the ID fallback when a file disappears or cannot be read.
       }
     }));
   }
 }
-
-export { deriveTitle };
 
 /**
  * Find the JSONL for the *current* Claude Code session.

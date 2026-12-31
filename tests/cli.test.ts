@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { cliEnv } from "./cli-env.js";
 
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
@@ -28,7 +29,7 @@ async function fixture() {
 async function runCli(dir: string, ...args: string[]) {
   return run(process.execPath, ["--import", loader, cli, ...args], {
     cwd: dir,
-    env: { ...process.env, HOME: dir, USERPROFILE: dir, CLAUDE_CONFIG_DIR: dir },
+    env: cliEnv(dir),
     encoding: "buffer",
     timeout: 30000,
   });
