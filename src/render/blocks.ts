@@ -297,6 +297,7 @@ export function renderBlocks(
             padded,
             { ...styles.toolBody, bg: theme.palette.toolBg },
             maybeTrim(inputText, opts.compact),
+            "toolInput",
           );
         }
         spacer(doc, theme, theme.spacing.paragraph);

@@ -90,16 +90,26 @@ function hardWrap(doc: Doc, text: string, maxWidth: number, preferWhitespace = f
 
 const proseMarker = /^\s*(?:[-+*•–—]|#{1,6}|\d{1,9}[.)])\s+$/u;
 
-function wrap(doc: Doc, text: string, maxWidth: number, mode: "prose" | "code" | "toolResult"): string[] {
-  const out: string[] = [];
+type WrapMode = "prose" | "code" | "toolInput" | "toolResult";
+
+interface Line {
+  text: string;
+  continuation?: boolean;
+}
+
+function wrap(doc: Doc, text: string, maxWidth: number, mode: WrapMode): Line[] {
+  const out: Line[] = [];
   for (const para of printableText(doc, text).split("\n")) {
     // Tool output can contain very long fields. Let the bounded search measure them.
     if (!para || (mode !== "toolResult" && doc.widthOfString(para) <= maxWidth)) {
-      out.push(para);
+      out.push({ text: para });
       continue;
     }
     if (mode !== "prose") {
-      for (const line of hardWrap(doc, para, maxWidth, mode === "toolResult")) out.push(line);
+      // Remember the source break before pagination splits the box into slices.
+      for (const [i, chunk] of hardWrap(doc, para, maxWidth, mode === "toolResult").entries()) {
+        out.push({ text: chunk, continuation: mode === "code" && i > 0 });
+      }
       continue;
     }
     let line = "";
@@ -113,17 +123,39 @@ function wrap(doc: Doc, text: string, maxWidth: number, mode: "prose" | "code" |
       const next = word.trimStart();
       const needsSplit = doc.widthOfString(next) > maxWidth;
       const keepMarker = needsSplit && proseMarker.test(line);
-      if (!keepMarker && line.trim()) out.push(line);
+      if (!keepMarker && line.trim()) out.push({ text: line });
       line = keepMarker ? line + next : next;
       if (needsSplit) {
         const chunks = hardWrap(doc, line, maxWidth);
         line = chunks.pop()!;
-        for (const chunk of chunks) out.push(chunk);
+        for (const chunk of chunks) out.push({ text: chunk });
       }
     }
-    if (line.trim()) out.push(line);
+    if (line.trim()) out.push({ text: line });
   }
   return out;
+}
+
+// Use the existing 10 pt padding so neither the text nor its wrap width changes.
+function drawContinuation(doc: Doc, theme: Theme, textX: number, centerY: number): void {
+  doc.save().translate(textX - 8, centerY)
+    .moveTo(0, -4).lineTo(0, 0).lineTo(6, 0)
+    .moveTo(3.5, -2.5).lineTo(6, 0).lineTo(3.5, 2.5)
+    .lineWidth(1).lineCap("round").lineJoin("round").stroke(theme.palette.accent)
+    .restore();
+}
+
+const explainedPages = new WeakSet<Doc["page"]>();
+
+function drawWrapLegend(doc: Doc, theme: Theme): void {
+  if (explainedPages.has(doc.page)) return;
+  explainedPages.add(doc.page);
+  // Keep the key outside the code and clear of the optional page number.
+  doc.markContent("Artifact", { type: "Pagination" });
+  doc.font(fonts.body).fontSize(theme.fontSize.body).fillColor(theme.palette.muted)
+    .text("A bent arrow means the previous line of code continues here.",
+      theme.page.margin, pageBottom(doc, theme) + 16, { lineBreak: false });
+  doc.endMarkedContent();
 }
 
 export function ensureSpace(doc: Doc, theme: Theme, needed: number, beforePageBreak?: () => void): void {
@@ -143,7 +175,7 @@ function drawLines(
   theme: Theme,
   box: Box,
   style: TextStyle,
-  lines: string[],
+  lines: Line[],
 ): void {
   if (lines.length === 0) return;
   const lh = lineHeight(style);
@@ -178,11 +210,13 @@ function drawLines(
     }
     setFont(doc, style);
     let y = startY + box.paddingY;
-    for (const line of slice) {
+    for (const { text, continuation } of slice) {
+      if (continuation) drawContinuation(doc, theme, textX, y + lh / 2);
       // Passing width would enable PDFKit’s own wrapper even with lineBreak disabled.
-      doc.text(line, textX, y, { lineBreak: false });
+      doc.text(text, textX, y, { lineBreak: false });
       y += lh;
     }
+    if (slice.some((line) => line.continuation)) drawWrapLegend(doc, theme);
     doc.y = startY + blockH;
     i += slice.length;
     if (i < lines.length) {
@@ -199,13 +233,13 @@ export function layoutText(
   box: Box,
   style: TextStyle,
   text: string,
-  mode: "prose" | "code" | "toolResult" = "prose",
+  mode: WrapMode = "prose",
 ) {
   const innerWidth = box.width - box.paddingX * 2 - (style.textIndent ?? 0) - (style.leftRuleWidth ?? 0);
   doc.font(fonts[style.font]).fontSize(style.size);
   const lines = wrap(doc, text, innerWidth, mode);
   const height = (count: number) => count ? box.paddingY * 2 + count * lineHeight(style) : 0;
-  const first = lines.findIndex((line) => /\S/.test(line));
+  const first = lines.findIndex((line) => /\S/.test(line.text));
   return {
     height: height(lines.length),
     firstVisibleHeight: first < 0 ? undefined : height(first + 1),
@@ -229,7 +263,7 @@ export function flowCode(
   box: Box,
   style: TextStyle,
   text: string,
-  mode: "code" | "toolResult" = "code",
+  mode: Exclude<WrapMode, "prose"> = "code",
 ): void {
   layoutText(doc, theme, box, style, text, mode).draw();
 }

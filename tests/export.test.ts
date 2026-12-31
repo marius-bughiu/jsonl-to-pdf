@@ -15,6 +15,7 @@ import { makeTheme } from "../src/render/theme.js";
 const cli = fileURLToPath(new URL("../src/cli.ts", import.meta.url));
 const loader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
 const run = promisify(execFile);
+const wrapLegend = "A bent arrow means the previous line of code continues here.";
 
 async function fixture(t: TestContext) {
   const dir = await mkdtemp(join(tmpdir(), "j2pdf-test-"));
@@ -96,7 +97,10 @@ function pageLayout(pdf: Buffer) {
     const guides = Array.from(content.matchAll(/^[-\d.]+ ([-\d.]+) 2 ([-\d.]+) re$/gm), ([, top, h]) => ({
       top: Number(top), bottom: Number(top) + Number(h),
     }));
-    return { lines, images, guides };
+    // The bent arrow is a stroked path translated into the code box's left padding.
+    const arrows = Array.from(content.matchAll(/^1 0 0 1 ([\d.]+) ([\d.]+) cm\n0 -4 m\n0 0 l\n6 0 l\n[^Q]*?\nS$/gm),
+      ([, x, y]) => ({ x: Number(x), y: Number(y) }));
+    return { lines, images, guides, arrows };
   });
 }
 
@@ -160,6 +164,10 @@ function checkContents(pdf: Buffer, roles: string[]) {
     assert.ok(lines.length > 1);
     const previous = new Map<number, number>();
     for (const [j, line] of lines.slice(0, -1).entries()) {
+      if (line.text === wrapLegend && line.y < margin) {
+        assert.ok(line.y === footer.y && line.x === margin && i >= firstBody);
+        continue;
+      }
       assert.ok(line.y >= margin && line.y <= height - margin);
       if (!heading.test(line.text)) continue;
       if (i < firstBody) {
@@ -612,6 +620,93 @@ test("compact prose splits only overwide words and preserves marker spacing and 
   ]);
 });
 
+// Match each drawing to its physical row, including the first row after a page break.
+function markedCode(pages: ReturnType<typeof pageLayout>) {
+  const { margin, height } = makeTheme(false).page;
+  return pages.flatMap(({ lines, arrows }) => {
+    const marked = arrows.map(({ x, y }) => {
+      const line = lines.find((l) => l.font === "PTMono-Regular" && Math.abs(height - l.y - y) < 4);
+      assert.ok(line && x > line.x - 10 && x + 6 < line.x, "arrow inside left padding");
+      return line.text;
+    });
+    const legends = lines.filter((l) => l.text === wrapLegend && l.y < margin);
+    assert.equal(legends.length, arrows.length ? 1 : 0);
+    return marked;
+  });
+}
+
+for (const mode of ["convert", "review"]) {
+  test(`${mode} distinguishes a wrapped Python comment from a real statement with --toc`, async (t) => {
+    const { dir, convert } = await fixture(t);
+    const prefix = "# " + "x".repeat(81);
+    const assignment = 'color = "green"';
+    const review = mode === "review";
+    for (const newline of [true, false]) {
+      const code = "# note\n".repeat(46) + prefix + (newline ? "\n" : "") + assignment;
+      await writeFile(join(dir, "color.jsonl"), [
+        message("user", "Pick a color."), message("assistant", "Here is an example."),
+        message("assistant", "```python\n" + code + "\n```"),
+      ].join("\n"));
+      const output = newline ? "statement.pdf" : "comment.pdf";
+      await convert(mode, "color.jsonl", ...(review ? ["--turns", "3..3"] : []), "--toc", "-o", output);
+      const pdf = await readFile(join(dir, output));
+      const body = checkContents(pdf, review ? ["ASSISTANT"] : ["USER", "ASSISTANT", "ASSISTANT"]);
+      assert.equal(body.length, 2);
+      if (review) {
+        assert.equal(body[0].lines.at(-2)!.text, prefix);
+        assert.equal(body[1].lines[0].text, assignment);
+        assert.doesNotMatch(pageText(pdf), /Pick a color|Here is an example/);
+      }
+      const codeLines = body.flatMap(({ lines }) => lines.filter((l) => l.font === "PTMono-Regular"));
+      assert.deepEqual(codeLines.map((l) => l.text), [...Array(46).fill("# note"), prefix, assignment]);
+      assert.deepEqual(markedCode(body), newline ? [] : [assignment]);
+    }
+  });
+}
+
+test("code wrap markers respect exact widths, real newlines and filtered turns", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const short = "# " + "x".repeat(32);
+  const full = "a".repeat(83);
+  // A single source line spans two pages. Each chunk has a distinct start.
+  const more = Array.from({ length: 55 }, (_, i) => String(i).padEnd(83, "b"));
+  const rows = [short + 'color = "green"', short, 'color = "green"', full.slice(1), full, full + "!", "",
+    full + more.join("") + "  end", "  next"];
+  await writeFile(join(dir, "widths.jsonl"), [
+    message("user", "```\n" + full + "HIDDEN\n```"),
+    message("assistant", ["```", ...rows, "```"].join("\r\n")),
+    message("assistant", "Done."),
+  ].join("\n"));
+  for (const mode of ["convert", "review"]) {
+    await convert(mode, "widths.jsonl", "--only=assistant", "--toc", "-o", mode + ".pdf");
+    const pdf = await readFile(join(dir, mode + ".pdf"));
+    const body = checkContents(pdf, ["ASSISTANT", "ASSISTANT"]);
+    assert.equal(body.length, 2);
+    assert.doesNotMatch(pageText(pdf), /HIDDEN/);
+    const code = body.flatMap(({ lines }) => lines.filter((l) => l.font === "PTMono-Regular"));
+    assert.deepEqual(code.map((l) => l.text), [...rows.slice(0, 5), full, "!", full, ...more, "  end", "  next"]);
+    assert.deepEqual(markedCode(body), ["!", ...more, "  end"]);
+  }
+});
+
+test("nested code wraps inside its own box without marking prose or tool results", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const full = "n".repeat(80); // 14 pt nesting leaves room for 80 columns.
+  await writeFile(join(dir, "nested.jsonl"), [
+    message("assistant", [task("a", "Check")]),
+    message("user", [{ type: "tool_result", tool_use_id: "a", content: "x".repeat(180) }]),
+  ].join("\n"));
+  await child(join(dir, "nested"), "a", "Check", [
+    "p".repeat(190), "```ts", full, full + "tail", "```",
+  ].join("\n"));
+  const { stdout } = await convert("nested.jsonl", "--dark", "-o", "-");
+  const pages = checkSubagentPages(stdout);
+  assert.deepEqual(markedCode(pages), ["tail"]);
+  const nested = positionedLines(stdout).filter((l) => l.text === full || l.text === "tail");
+  assert.deepEqual(nested.map((l) => l.text), [full, full, "tail"]);
+  assert.ok(nested.every((l) => l.x === makeTheme(true).page.margin + 14 + 10));
+});
+
 test("fenced dialogue keeps selectable code, spacing and page breaks in both themes and review", async (t) => {
   const { dir, convert } = await fixture(t);
   const rows = Array.from({ length: 75 }, (_, i) => "  tree_" + (i + 1));
@@ -625,7 +720,8 @@ test("fenced dialogue keeps selectable code, spacing and page breaks in both the
     await convert(mode === "review" ? "review" : "convert", "trees.jsonl", ...flags, "-o", mode + ".pdf");
     const pages = pageLayout(await readFile(join(dir, mode + ".pdf")));
     assert.ok(pages.length > 1);
-    const lines = pages.flatMap((page) => page.lines);
+    assert.deepEqual(markedCode(pages), [long.slice(83, 166), long.slice(166)]);
+    const lines = pages.flatMap((page) => page.lines.filter((l) => l.text !== wrapLegend));
     assert.ok(pages.every((page) => page.lines.some((line) => line.text.startsWith("  tree_"))));
     assert.match(lines[1].text, /turns: 1$/);
     assert.deepEqual(lines.slice(2).map((line) => line.text), [
