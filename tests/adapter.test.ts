@@ -176,6 +176,25 @@ test("tool_result becomes toolResult block", async () => {
   }
 });
 
+test("user records group adjacent results separately from sibling images and text", async () => {
+  const timestamp = "2026-03-05T05:00:02Z";
+  const text = { type: "text", text: "Next question" };
+  const result = { type: "tool_result", tool_use_id: "a", content: [{ type: "text", text: "Quoted" }] };
+  const image = { type: "image", source: { media_type: "image/png", data: "sample" } };
+  const conv = await claudeCodeAdapter.load(execStream(
+    { type: "user", uuid: "mixed", timestamp, message: { role: "user", content: [
+      result, { type: "text", text: "  " }, result, image, text, result, image,
+    ] } },
+    { type: "user", message: { role: "user", content: "Separate message" } },
+  ));
+  assert.equal(conv.title, text.text);
+  assert.deepEqual(conv.turns.map((t) => [t.role, ...t.blocks.map((b) => b.kind)]), [
+    ["system", "toolResult", "toolResult"], ["user", "attachment", "text"],
+    ["system", "toolResult"], ["user", "attachment"], ["user", "text"],
+  ]);
+  assert.ok(conv.turns.slice(0, 4).every((t) => t.uuid === "mixed" && t.timestamp === timestamp));
+});
+
 test("tool exclusions match original names and IDs without retaining them in masked output", async () => {
   const first = "ghp_" + "A".repeat(26);
   const second = "ghp_" + "B".repeat(26);

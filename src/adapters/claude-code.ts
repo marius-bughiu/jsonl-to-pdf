@@ -73,6 +73,7 @@ export const claudeCodeAdapter: Adapter = {
     if (opts.only || opts.excludeTools?.size) state.tools = new Map();
     const conv = await loadClaudeCode(input, opts, state);
     if (state.tools) filterTurns(conv, opts, state.tools);
+    if (!opts.only && !opts.review) splitToolResults(conv);
     // Hidden files can share a line number. Keep the totals but show that example once.
     const importLoss = state.loss && {
       ...state.loss,
@@ -81,6 +82,32 @@ export const claudeCodeAdapter: Adapter = {
     return { ...conv, importLoss, filteredThinking: state.filteredThinking };
   },
 };
+
+// Split only after exclusions, so a removed result doesn't divide one user
+// message. Speaker filters and review already select whole messages by role.
+function splitToolResults(conv: NormalizedConversation) {
+  const turns: Turn[] = [];
+  for (const turn of conv.turns) {
+    if (turn.role !== "user") {
+      for (const block of turn.blocks) {
+        if (block.kind === "subagent") splitToolResults(block.conversation);
+      }
+      turns.push(turn);
+      continue;
+    }
+
+    let current: Turn | undefined;
+    for (const block of turn.blocks) {
+      const role = block.kind === "toolResult" ? "system" : "user";
+      if (current?.role !== role) {
+        current = { ...turn, role, blocks: [] };
+        turns.push(current);
+      }
+      current.blocks.push(block);
+    }
+  }
+  conv.turns = turns;
+}
 
 // Block identity survives masking, even when the displayed IDs or names collide.
 type ToolScope = Pick<ClaudeLine, "sessionId" | "agentId">;
@@ -185,15 +212,11 @@ function filterTurns(root: NormalizedConversation, opts: AdapterOptions, tools: 
     }
 
     conv.turns = conv.turns.filter((turn) => {
-      const { blocks } = turn;
-      turn.blocks = blocks.filter((block) => keep(block, turn.role));
+      turn.blocks = turn.blocks.filter((block) => keep(block, turn.role));
       if (only) {
         // A hidden launcher can still contain visible child messages. Don't
         // attribute that structural heading to either speaker.
         turn.role = turn.blocks.every((b) => b.kind === "subagent") ? "sub-agents" : only;
-      } else if (blocks.some((b) => b.kind === "toolResult") && !turn.blocks.some((b) => b.kind === "toolResult")) {
-        // Only a remaining result makes an unfiltered user message a system turn.
-        turn.role = "user";
       }
       return turn.blocks.length > 0;
     });
@@ -431,13 +454,10 @@ async function loadClaudeCode(
 
     if (msg.role === "user") {
       const blocks: Block[] = [];
-      let isToolResult = false;
       if (Array.isArray(msg.content)) {
         for (const cb of msg.content) {
           if (cb?.type === "tool_result") {
-            // A sibling text block still belongs to the user in an excerpt.
             if (review) continue;
-            isToolResult = true;
             blocks.push(toolResult(cb, v));
           } else if (cb?.type === "text" && typeof cb.text === "string") {
             if (cb.text.trim()) {
@@ -462,13 +482,7 @@ async function loadClaudeCode(
         if (!firstUserText && !v.isSidechain) firstUserText = text;
       }
       if (blocks.length > 0) {
-        turns.push({
-          // For speaker selection keep the origin of sibling text and images.
-          role: isToolResult && !opts.only ? "system" : "user",
-          blocks,
-          timestamp,
-          uuid,
-        });
+        turns.push({ role: "user", blocks, timestamp, uuid });
       }
       continue;
     }
