@@ -74,7 +74,23 @@ jsonl-to-pdf list
 
 You can also launch the picker with `npx jsonl-to-pdf`, `bunx jsonl-to-pdf` or `pnpm dlx jsonl-to-pdf`.
 
-**main** lists projects from file metadata and reads titles only for the project you choose. Press Enter to see all its sessions, newest first, or type part of a title or session ID. Matching ignores case. If nothing matches, you can try again without rereading the files.
+### Find sessions by day
+
+Check that `jsonl-to-pdf list --help` shows `YYYY-MM-DD` before using a date. Older builds can silently list every session.
+
+```bash
+jsonl-to-pdf list 2026-12-31
+jsonl-to-pdf list --titles 2026-12-31
+jsonl-to-pdf list --json 2026-12-31
+```
+
+On **main**, `list` and the picker use the **UTC date the JSONL file was last modified**. The examples above include files modified from `2026-12-31 00:00:00 UTC` up to, but excluding, `2027-01-01 00:00:00 UTC`. On narrow screens the picker can shorten a time to `23:59:59Z`. The `Z` means UTC.
+
+`list` accepts one optional `YYYY-MM-DD` across all projects. Omit it for all sessions. Put the date before `--` because `list` ignores everything after it. An invalid date or extra argument exits with code 2.
+
+The default listing uses file metadata only. Add `--titles` to read the matching files. With `--json`, the result is the same array of session records with ISO timestamps in `modifiedAt`, or `[]` if nothing matched.
+
+The picker reads titles only for the project you choose. Press Enter for all sessions, newest first, or search by part of a title or session ID, ignoring case. A full date first finds sessions modified that day. If only titles or IDs match, the picker tells you before showing them. If nothing matches, try again without rereading the files.
 
 On **main**, identical rows include an ID suffix. With `--redact`, the picker hides what you type and matches against masked titles and IDs. If two IDs look the same after masking, the picker numbers the choices.
 

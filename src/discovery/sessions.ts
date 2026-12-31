@@ -4,6 +4,7 @@ import { basename, join } from "node:path";
 import { ClaudeTitle, type ClaudeLine } from "../adapters/claude-code.js";
 import { readJsonlLines } from "../parser/jsonl-stream.js";
 import { redact } from "../utils/redact.js";
+import { utcDay } from "./modified.js";
 import {
   claudeProjectsRoot,
   decodeProjectDir,
@@ -40,6 +41,7 @@ export async function deriveTitle(filePath: string, redactTitles = false) {
 
 export async function listSessions(opts?: {
   root?: string;
+  modifiedDay?: string;
   withTitles?: boolean;
   redactTitles?: boolean;
 }): Promise<SessionSummary[]> {
@@ -66,6 +68,7 @@ export async function listSessions(opts?: {
         continue;
       }
       if (!s.isFile()) continue;
+      if (opts?.modifiedDay && utcDay(s.mtime) !== opts.modifiedDay) continue;
       const summary: SessionSummary = {
         sessionId: basename(entry, ".jsonl"),
         projectDir: dir,

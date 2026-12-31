@@ -110,7 +110,8 @@ async function run() {
   }
   // Keep convert help and version available even with conflicting arguments.
   if (outputCount > 1) fail(ExitCode.BadArgs, "Choose one output. Pass -o or --output only once.");
-  await runCommand(main, { rawArgs: argv });
+  // list has always ignored the tail after "--". Don't parse it as a day.
+  await runCommand(main, { rawArgs: name === "list" ? before : argv });
 }
 
 run().catch((err: unknown) => {

@@ -1,6 +1,8 @@
 import { defineCommand } from "citty";
 import pc from "picocolors";
+import { formatModifiedAt, isUtcDay } from "../discovery/modified.js";
 import { listSessions } from "../discovery/sessions.js";
+import { ExitCode, fail } from "../utils/exit.js";
 
 export const listCommand = defineCommand({
   meta: {
@@ -8,17 +10,26 @@ export const listCommand = defineCommand({
     description: "List Claude Code sessions discovered on this machine.",
   },
   args: {
+    day: {
+      type: "positional",
+      required: false,
+      description: "Filter by the file's UTC modification date (YYYY-MM-DD).",
+    },
     json: {
       type: "boolean",
       description: "Output JSON instead of a table.",
     },
     titles: {
       type: "boolean",
-      description: "Read each file to derive a title (slower).",
+      description: "Read each matching file to derive a title (slower).",
     },
   },
   async run({ args }) {
-    const sessions = await listSessions({ withTitles: args.titles === true });
+    const { day } = args;
+    if (args._.length > 1 || (day !== undefined && !isUtcDay(day))) {
+      fail(ExitCode.BadArgs, "Pass at most one valid UTC date (YYYY-MM-DD). Run jsonl-to-pdf list --help for usage.");
+    }
+    const sessions = await listSessions({ modifiedDay: day, withTitles: args.titles === true });
     if (args.json) {
       process.stdout.write(
         JSON.stringify(
@@ -37,7 +48,7 @@ export const listCommand = defineCommand({
       return;
     }
     if (sessions.length === 0) {
-      process.stderr.write("No sessions found.\n");
+      process.stderr.write(day ? `No sessions modified on ${day} UTC.\n` : "No sessions found.\n");
       return;
     }
     let lastProject: string | null = null;
@@ -50,7 +61,7 @@ export const listCommand = defineCommand({
         s.sizeBytes < 1024 * 1024
           ? `${(s.sizeBytes / 1024).toFixed(0)}KB`
           : `${(s.sizeBytes / 1024 / 1024).toFixed(1)}MB`;
-      const date = s.modifiedAt.toISOString().slice(0, 16).replace("T", " ");
+      const date = formatModifiedAt(s.modifiedAt);
       const title = s.title ?? pc.dim(s.sessionId.slice(0, 8));
       process.stdout.write(
         `  ${pc.dim(date)}  ${pc.dim(size.padStart(6))}  ${title}\n`,

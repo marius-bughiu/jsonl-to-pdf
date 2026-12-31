@@ -1207,11 +1207,11 @@ test("list rejects conversion flags and preserves JSON, titles and option termin
   assert.equal(JSON.parse(plain.stdout.toString())[0].title, undefined);
 });
 
-async function terminal(dir: string, keys: string[], args: string[], status = 0, size = [100, 24]) {
+async function terminal(dir: string, keys: string[], args: string[], status = 0, size = [100, 24], tz = process.env.TZ) {
   const preload = fileURLToPath(new URL("./picker-terminal.cjs", import.meta.url));
   const result = spawnSync(process.execPath, ["--require", preload, "--import", loader, cli, ...args], {
     cwd: dir, encoding: "utf8", timeout: 30000,
-    env: { ...cliEnv(dir),
+    env: { ...cliEnv(dir), TZ: tz,
       TERM: "xterm-256color", NO_COLOR: "1", PICKER_KEYS: JSON.stringify(keys), PICKER_SIZE: JSON.stringify(size) },
   });
   assert.ifError(result.error);
@@ -1242,6 +1242,105 @@ function activeRow(screen: string[]) {
   assert.equal(active.length, 1, screen.join("\n"));
   return active[0];
 }
+
+async function yearEnd(t: TestContext) {
+  const dir = await cliDirectory(t);
+  const project = join(projectsDir(dir), encodeProjectDir(join(dir, "Calendar")));
+  await mkdir(project);
+  const midnight = Date.parse("2026-12-31T00:00:00Z") / 1000;
+  await addSession(project, "before", "Previous", "BEFORE", midnight - 1);
+  await addSession(project, "start", "Daily", "MORNING", midnight);
+  await addSession(project, "end", "Daily", "EVENING", midnight + 86399);
+  await addSession(project, "after", "Next", "AFTER", midnight + 86400);
+  return { dir, project };
+}
+
+test("list filters the UTC modified day before reading titles and preserves JSON", async (t) => {
+  const { dir, project } = await yearEnd(t);
+  const day = "2026-12-31";
+  const plain = await terminal(dir, [], ["list", "--json", day], 0, undefined, "America/Los_Angeles");
+  assert.equal(plain.reads, 0);
+  const rows = JSON.parse(plain.stdout);
+  assert.deepEqual(rows.map((s: { modifiedAt: string }) => s.modifiedAt),
+    ["2026-12-31T23:59:59.000Z", "2026-12-31T00:00:00.000Z"]);
+  assert.deepEqual(Object.keys(rows[0]).sort(), ["filePath", "modifiedAt", "projectPath", "sessionId", "sizeBytes"]);
+  const titled = await terminal(dir, [], ["list", day, "--titles", "--json"], 0, undefined, "Asia/Tokyo");
+  assert.deepEqual(JSON.parse(titled.stdout), rows.map((s: object) => ({ ...s, title: "Daily" })));
+  assert.deepEqual(titled.paths.sort(), ["end", "start"].map((id) => join(project, id + ".jsonl")));
+  assert.equal(titled.reads, 2);
+  const table = await terminal(dir, [], ["list", "--titles", day, "--", "--json", "--help"]);
+  assert.match(table.stdout, /2026-12-31 23:59:59 UTC.*Daily/);
+  assert.match(table.stdout, /2026-12-31 00:00:00 UTC.*Daily/);
+  assert.doesNotMatch(table.stdout, /Previous|Next/);
+});
+
+test("list distinguishes an empty UTC day from an invalid or extra argument", async (t) => {
+  const { dir } = await yearEnd(t);
+  for (const day of ["2027-01-02", "2024-02-29"]) {
+    const empty = await terminal(dir, [], ["list", "--titles", "--json", day]);
+    assert.deepEqual(JSON.parse(empty.stdout), []);
+    assert.equal(empty.reads, 0);
+    assert.equal(empty.stderr, "");
+  }
+  const table = await terminal(dir, [], ["list", "2027-01-02"]);
+  assert.equal(table.stdout, "");
+  assert.match(table.stderr, /No sessions.*2027-01-02.*UTC/);
+  for (const args of [["2027-02-29"], ["2026-04-31"], ["2026-1-01"], ["anything"], ["2026-12-31", "2027-01-01"]]) {
+    const invalid = await terminal(dir, [], ["list", "--titles", "--json", ...args], 2);
+    assert.equal(invalid.reads, 0);
+    assert.equal(invalid.stdout, "");
+    assert.match(invalid.stderr, /YYYY-MM-DD/);
+    assert.match(invalid.stderr, /UTC/);
+  }
+  const help = await terminal(dir, [], ["list", "--help"]);
+  assert.match(help.stdout, /YYYY-MM-DD/);
+  assert.match(help.stdout, /UTC/);
+});
+
+test("picker retries UTC day searches without rereading and exports the selected same-title session", async (t) => {
+  const { dir } = await yearEnd(t);
+  const keys = ["\r", "2027-02-29\r", "2027-01-02\r", "2026-12-31\r", down + "\r"];
+  const result = await terminal(dir, keys, pick, 0, [44, 5], "America/Los_Angeles");
+  assert.deepEqual(result.prompts.map((p) => p.reads), [0, 4, 4, 4, 4]);
+  assert.match(result.prompts[1].frame, /YYYY-MM-DD/);
+  assert.match(result.prompts[1].frame, /UTC/);
+  assert.match(result.stdout, /Invalid.*YYYY-MM-DD/);
+  assert.match(result.stdout, /No matches/);
+  assert.doesNotMatch(result.stdout + result.stderr, /2027-02-29|2027-01-02|Previous|Next/);
+  const { frame, screens } = result.prompts[4];
+  assert.equal(frame.match(/[●○]/g)?.length, 2);
+  assert.match(activeRow(screens[0]), /Daily.*23:59:59 UTC/);
+  assert.match(activeRow(screens[1]), /Daily.*00:00:00 UTC/);
+  const pdf = await readFile(join(dir, "selected.pdf"));
+  assert.equal(property(pdf, "Title"), "Daily");
+  assert.deepEqual(pageLines(pdf).slice(-2), ["USER", "MORNING"]);
+});
+
+test("picker shows UTC times for long titles on a compact day lookup", async (t) => {
+  const { dir, project } = await yearEnd(t);
+  const time = Date.parse("2026-12-31T12:34:56Z") / 1000;
+  await addSession(project, "midday", "Planning the next orchard tour", "MIDDAY", time);
+  await addSession(project, "later", "Review 2026-12-31", "OFFDAY", time + 86400);
+  const result = await terminal(dir, ["\r", "2026-12-31\r", down + "\r"],
+    ["--no-subagents", "-o", "compact.pdf"], 0, [24, 4], "Asia/Tokyo");
+  const screen = result.prompts[2].screens[1];
+  assert.match(activeRow(screen), /tour.*12:34:56Z/);
+  assert.match(screen.join("\n"), /23:59:59Z[\s\S]*00:00:00Z/);
+  const pdf = await readFile(join(dir, "compact.pdf"));
+  assert.equal(property(pdf, "Title"), "Planning the next orchard tour");
+  assert.deepEqual(pageLines(pdf).slice(-2), ["USER", "MIDDAY"]);
+});
+
+test("picker keeps numeric IDs and date-like titles searchable as text", async (t) => {
+  const { dir, project } = await yearEnd(t);
+  await addSession(project, "20261234", "Plan 2027-02-29 and 2027-03-01", "NUMERIC", 1700000000);
+  for (const query of ["2026", "2027-02-29", "2027-03-01"]) {
+    const result = await terminal(dir, ["\r", query + "\r", "\x03"], pick, 130);
+    assert.match(result.prompts[2].frame, /Plan 2027-02-29/);
+    assert.equal(result.prompts[2].frame.match(/[●○]/g)?.length, 1);
+    if (query === "2027-03-01") assert.match(result.stdout, /Showing title or ID matches/);
+  }
+});
 
 for (const size of [[44, 12], [90, 24], [24, 4]]) {
   test(`picker keeps the selected project and filtered session visible at ${size.join("x")}`, async (t) => {
