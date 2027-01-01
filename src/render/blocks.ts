@@ -25,9 +25,12 @@ export interface RenderOptions {
 
 const COMPACT_TOOL_LINES = 30;
 
+type BeforeHeading = (height: number) => void;
+
 function drawHeading(
   doc: Doc, theme: Theme, role: Turn["role"], indent: number,
   timeHeight: number, firstHeight: number, contents?: Contents, messageNumber?: number,
+  beforeHeading?: BeforeHeading,
 ): number {
   const palette = theme.palette;
   const label = role.toUpperCase() as Uppercase<Turn["role"]>;
@@ -37,13 +40,15 @@ function drawHeading(
       : role === "assistant"
         ? palette.assistantFg
         : palette.systemFg;
-  doc.font(fonts.bodyBold).fontSize(theme.fontSize.small).fillColor(fg);
-  const h = doc.currentLineHeight() + 6;
+  const h = doc.font(fonts.bodyBold).fontSize(theme.fontSize.small).currentLineHeight() + 6;
   const heading = h + 4 + timeHeight;
   const needed = heading + firstHeight;
   // If the leading whitespace cannot fit on a fresh page, keep just the heading and time together.
-  ensureSpace(doc, theme, needed <= theme.page.height - theme.page.margin * 2 ? needed : heading);
+  const reserved = needed <= theme.page.height - theme.page.margin * 2 ? needed : heading;
+  beforeHeading?.(reserved);
+  ensureSpace(doc, theme, reserved);
   // Only now do we know which page will contain the heading.
+  doc.font(fonts.bodyBold).fontSize(theme.fontSize.small).fillColor(fg);
   const bodyX = theme.page.margin + indent;
   const y = doc.y;
 
@@ -240,7 +245,7 @@ export function renderBlocks(
   doc: Doc,
   theme: Theme,
   source: Block[],
-  opts: RenderOptions,
+  { beforeHeading, ...opts }: RenderOptions & { beforeHeading?: BeforeHeading },
   depth: number,
   role?: Turn["role"],
   timestamp?: string,
@@ -278,7 +283,8 @@ export function renderBlocks(
       ? layoutText(doc, theme, plain, { ...styles.bodyMuted, font: "bodyItalic" }, formatTs(timestamp))
       : undefined;
     const gaps = leading.reduce((sum, block) => sum + block.height + theme.spacing.paragraph, 0);
-    startY = drawHeading(doc, theme, pendingRole, indent, time?.height ?? 0, gaps + firstHeight, contents, messageNumber);
+    startY = drawHeading(doc, theme, pendingRole, indent, time?.height ?? 0, gaps + firstHeight,
+      contents, messageNumber, beforeHeading);
     pendingRole = undefined;
     time?.draw();
     for (const block of leading) {
@@ -310,8 +316,10 @@ export function renderBlocks(
       continue;
     }
 
-    // Results and images need their first box measured before placing a heading.
-    if (block.kind !== "toolResult" && block.kind !== "attachment") startTurn(lineHeight(styles.body));
+    // Results, images and inline children measure their own first visible content.
+    if (block.kind !== "toolResult" && block.kind !== "attachment" && block.kind !== "subagent") {
+      startTurn(lineHeight(styles.body));
+    }
     switch (block.kind) {
       case "toolCall": {
         const number = block.callNumber ? ` · #${block.callNumber}` : "";
@@ -387,17 +395,22 @@ export function renderBlocks(
         break;
       }
       case "subagent": {
+        const reference = opts.subagentMode === "appendix";
+        if (reference) startTurn(lineHeight(styles.body));
         if (block.unassigned) {
-          const reference = opts.subagentMode === "appendix";
           if (!inUnassignedGroup) {
             const heading = reference ? "Unassigned sub-agents (see appendix)" : "Unassigned sub-agents";
-            flowProse(doc, theme, plain, styles.toolHeader, heading);
-            spacer(doc, theme, theme.spacing.paragraph);
+            const title = layoutText(doc, theme, plain, styles.toolHeader, heading);
+            if (pendingRole) leading.push(title);
+            else {
+              title.draw();
+              spacer(doc, theme, theme.spacing.paragraph);
+            }
             inUnassignedGroup = true;
           }
           if (reference) break;
         }
-        if (opts.subagentMode === "appendix") {
+        if (reference) {
           // Just leave a small reference; the appendix walker will render it.
           flowProse(
             doc,
@@ -409,8 +422,10 @@ export function renderBlocks(
           spacer(doc, theme, theme.spacing.paragraph);
           break;
         }
-        finishGuide();
-        renderSubagentInline(doc, theme, block, opts, depth + 1);
+        renderSubagentInline(doc, theme, block, opts, depth + 1, (height) => {
+          startTurn(height);
+          finishGuide();
+        });
         // A chain of final children needs just one gap before the next block.
         if (depth === 0 || i + 1 < blocks.length) {
           spacer(doc, theme, theme.spacing.paragraph + theme.spacing.block);
@@ -446,6 +461,7 @@ function renderSubagentInline(
   block: Block & { kind: "subagent" },
   opts: RenderOptions,
   depth: number,
+  startParent: BeforeHeading,
 ): void {
   const p = theme.palette;
   const subIndent = subagentIndent(theme, depth);
@@ -453,14 +469,24 @@ function renderSubagentInline(
   const level = subIndent === contentWidth(theme) / 2 ? `Level ${depth} · ` : "";
   const note = block.conversation.only === "user" ? " · Prompts may come from the parent agent." : "";
   const badgeText = level + subagentLabel(block) + note;
-  flowProse(doc, theme, { ...bareBox(theme, subIndent), paddingX: 6, paddingY: 3 },
+  const badge = layoutText(doc, theme, { ...bareBox(theme, subIndent), paddingX: 6, paddingY: 3 },
     { font: "bodyBold", size: theme.fontSize.small, color: p.subagentBadgeFg, bg: p.subagentBadgeBg },
     badgeText);
-  spacer(doc, theme, 4);
+
+  // Measure through the first visible line before placing the parent destination or badge.
+  function drawBadge(firstHeight: number): void {
+    const needed = badge.height + 4 + firstHeight;
+    startParent(needed);
+    // A sibling or appendix entry may have no pending parent heading.
+    if (needed <= theme.page.height - theme.page.margin * 2) ensureSpace(doc, theme, needed);
+    badge.draw();
+    spacer(doc, theme, 4);
+  }
 
   for (const [i, turn] of block.conversation.turns.entries()) {
     if (i > 0) spacer(doc, theme, theme.spacing.paragraph);
-    renderBlocks(doc, theme, turn.blocks, opts, depth, turn.role);
+    const options = i === 0 ? { ...opts, beforeHeading: drawBadge } : opts;
+    renderBlocks(doc, theme, turn.blocks, options, depth, turn.role);
   }
 }
 
