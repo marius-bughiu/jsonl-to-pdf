@@ -731,6 +731,57 @@ test("nested code wraps inside its own box without marking prose or tool results
   assert.ok(nested.every((l) => l.x === makeTheme(true).page.margin + 14 + 10));
 });
 
+test("fenced JavaScript keeps distinct Unicode identifiers in selectable text", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const composed = "caf\u00e9";
+  const decomposed = "cafe\u0301";
+  const source = [
+    `const ${composed} = 1;`,
+    `const ${decomposed} = 2;`,
+    `console.log(${composed}, ${decomposed});`,
+    `console.log(${composed}, ${composed});`,
+    `console.log(${decomposed}, ${composed}, ${decomposed}, ${composed});`,
+  ];
+  // The accent belongs to the last of the 83 cells, even at a hard wrap.
+  const edge = "// " + "x".repeat(76) + decomposed;
+  const prose = "Bucures\u0326ti Привет " + decomposed;
+  await writeFile(join(dir, "names.jsonl"), [
+    message("user", "Show both names."),
+    message("assistant", [prose, "```js", ...source, edge + composed + decomposed, "```", prose].join("\n")),
+  ].join("\n"));
+
+  for (const [mode, ...flags] of [["convert"], ["convert", "--only=assistant"], ["review"]]) {
+    const output = mode + flags.length + ".pdf";
+    const { stderr } = await convert(mode, "names.jsonl", ...flags, "-o", output);
+    assert.doesNotMatch(stderr.toString(), /Unsupported characters/);
+    const pages = pageLayout(await readFile(join(dir, output)));
+    const lines = pages.flatMap((page) => page.lines);
+    assert.equal(lines.filter((l) => l.text === "București Привет café").length, 2);
+    const code = lines.filter((l) => l.font === "PTMono-Regular").map((l) => l.text);
+    assert.deepEqual(code, [...source, edge, composed + decomposed]);
+    assert.deepEqual(markedCode(pages), [composed + decomposed]);
+    const check = spawnSync(process.execPath, ["--check"], {
+      input: code.slice(0, source.length).join("\n"), cwd: dir, env: cliEnv(dir),
+    });
+    assert.equal(check.status, 0, check.stderr.toString());
+  }
+});
+
+test("fenced code warns once for unrenderable marks without exposing masked or filtered text", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const token = "ghp_" + "SyntheticQuestion".repeat(2);
+  await writeFile(join(dir, "marks.jsonl"), [
+    message("user", "```\nHIDDEN\n```"),
+    message("assistant", ["```", "s\u0326 ș s\u0326 " + token, "q\u0338 q\u0301", "```"].join("\n")),
+  ].join("\n"));
+  const { stderr } = await convert("review", "marks.jsonl", "--only=assistant", "-o", "marks.pdf");
+  assert.equal(stderr.toString().match(/Unsupported characters/g)?.length, 1);
+  assert.doesNotMatch(stderr.toString(), /SyntheticQuestion|HIDDEN|q\u0338/);
+  assert.deepEqual(pageLines(await readFile(join(dir, "marks.pdf"))).slice(3), [
+    "s\u0326 ș s\u0326 [redacted:github-token]", "q◊ q◊",
+  ]);
+});
+
 test("fenced dialogue keeps selectable code, spacing and page breaks in both themes and review", async (t) => {
   const { dir, convert } = await fixture(t);
   const rows = Array.from({ length: 75 }, (_, i) => "  tree_" + (i + 1));
