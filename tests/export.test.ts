@@ -2981,6 +2981,77 @@ test("convert --only separates mixed messages, numbers calls and leaves source m
   assert.doesNotMatch(text, /THOUGHT|TAIL|PROMPT/);
 });
 
+const promptBadge = "Sub-agent 1 · Prompts may come from the parent agent.";
+
+async function promptExport(t: TestContext, count: number, prompt: string, filtered = false) {
+  const { dir, convert } = await fixture(t);
+  const parent = join(dir, "parentMARK");
+  const calls = [task("callMARK", "descriptionMARK")];
+  if (filtered) {
+    calls.unshift(task("firstMARK", "hiddenMARK"));
+    await child(parent, "firstMARK", "hiddenMARK", "answerMARK");
+  }
+  await writeFile(parent + ".jsonl", [
+    message("user", Array(count).fill("row").join("\n")), message("assistant", calls),
+  ].join("\n"));
+  await childTranscript(parent, "childMARK", "descriptionMARK",
+    ...(filtered ? [message("assistant", "replyMARK")] : []), message("user", prompt));
+  return async (...flags: string[]) => {
+    const { stdout, stderr } = await convert("convert", "parentMARK.jsonl", "--only=user", ...flags, "-o", "-");
+    assert.doesNotMatch(pageText(stdout) + stdout.toString("latin1") + stderr, /MARK|ASSISTANT|Tool:/);
+    return stdout;
+  };
+}
+
+for (const count of [39, 40, 41, 42, 43]) {
+  test(`--only=user indexes the complete inline sub-agent start after ${count} lines`, async (t) => {
+    const render = await promptExport(t, count, "Check the plan.");
+    const body = checkContents(await render("--toc"), ["USER", "SUB-AGENTS"]);
+    assert.equal(body.length, count === 39 ? 1 : 2);
+    const group = body.at(-1)!.lines.slice(-5, -1);
+    assert.deepEqual(group.map((l) => l.text), ["2. SUB-AGENTS", promptBadge, "USER", "Check the plan."]);
+    const { margin, height } = makeTheme(false).page;
+    assert.deepEqual(group.map((l) => l.x), [margin + 6, margin + 20, margin + 20, margin + 14]);
+    for (let i = 1; i < group.length; i++) {
+      const gap = group[i - 1].y - group[i].y;
+      assert.ok(gap > 12 && gap < 25);
+    }
+    if (count > 39) {
+      assert.equal(body[0].lines.at(-2)!.text, "row");
+      assert.ok(group[0].y > height - margin - 15);
+    }
+  });
+}
+
+test("compact inline starts follow filtering and reserve only the first visible prompt line", async (t) => {
+  const rows = Array.from({ length: 60 }, (_, i) => `Prompt ${i + 1}`);
+  // The leading blank and one visible line fit at 38 rows. The rest can flow.
+  for (const count of [38, 39]) {
+    const render = await promptExport(t, count, "\n" + rows.join("\n"), true);
+    const pdf = await render("--compact", "--toc");
+    const body = checkContents(pdf, ["USER", "SUB-AGENTS"]);
+    assert.equal(body.length, 3);
+    const lines = body[count === 38 ? 0 : 1].lines.map((l) => l.text);
+    const start = lines.indexOf("2. SUB-AGENTS");
+    assert.deepEqual(lines.slice(start, start + 4), ["2. SUB-AGENTS", promptBadge, "USER", rows[0]]);
+    assert.deepEqual(pageLines(pdf).filter((l) => l.startsWith("Prompt ")), rows);
+  }
+});
+
+test("without an index the group moves together, while an appendix keeps the short reference", async (t) => {
+  const render = await promptExport(t, 42, "Check the plan.");
+  const plain = await render("--compact");
+  assert.doesNotMatch(plain.toString("latin1"), /\/Outlines|\/GoTo/);
+  const pages = checkSubagentPages(plain);
+  assert.equal(pages.length, 2);
+  assert.deepEqual(pages[1].lines.map((l) => l.text), ["SUB-AGENTS", promptBadge, "USER", "Check the plan."]);
+  const body = checkContents(await render("--toc", "--subagents-mode=appendix"), ["USER", "SUB-AGENTS"]);
+  assert.equal(body.length, 2);
+  assert.deepEqual(body[0].lines.slice(-3, -1).map((l) => l.text), ["2. SUB-AGENTS", "Sub-agent 1 (see appendix)"]);
+  assert.deepEqual(body[1].lines.slice(0, -1).map((l) => l.text),
+    ["Appendix — Sub-agents", promptBadge, "USER", "Check the plan."]);
+});
+
 test("convert --only keeps roles local through nested launchers, even without the parent speaker", async (t) => {
   const { dir, convert } = await fixture(t);
   const tree = join(dir, "tree");
