@@ -1,5 +1,5 @@
 import type PDFDocument from "pdfkit";
-import { fonts, printableText } from "./fonts.js";
+import { drawCodeLine, fonts, printableText } from "./fonts.js";
 import type { Theme } from "./theme.js";
 
 export type Doc = InstanceType<typeof PDFDocument>;
@@ -94,21 +94,29 @@ type WrapMode = "prose" | "code" | "toolInput" | "toolResult";
 
 interface Line {
   text: string;
+  sourceCells?: string[];
   continuation?: boolean;
 }
 
 function wrap(doc: Doc, text: string, maxWidth: number, mode: WrapMode): Line[] {
   const out: Line[] = [];
-  for (const para of printableText(doc, text).split("\n")) {
+  for (const source of printableText(doc, text, mode === "code").split("\n")) {
+    // Measure the visible PT Mono cells. Keep their source spellings aligned
+    // with the same breaks, including continuations on another page.
+    const para = mode === "code" ? source.normalize("NFC") : source;
+    const cells = para === source ? undefined : source.match(/\P{M}\p{M}*/gu)!;
     // Tool output can contain very long fields. Let the bounded search measure them.
     if (!para || (mode !== "toolResult" && doc.widthOfString(para) <= maxWidth)) {
-      out.push({ text: para });
+      out.push({ text: para, sourceCells: cells });
       continue;
     }
     if (mode !== "prose") {
       // Remember the source break before pagination splits the box into slices.
+      let start = 0;
       for (const [i, chunk] of hardWrap(doc, para, maxWidth, mode === "toolResult").entries()) {
-        out.push({ text: chunk, continuation: mode === "code" && i > 0 });
+        const sourceCells = cells?.slice(start, start + chunk.length);
+        out.push({ text: chunk, sourceCells, continuation: mode === "code" && i > 0 });
+        start += chunk.length;
       }
       continue;
     }
@@ -210,10 +218,11 @@ function drawLines(
     }
     setFont(doc, style);
     let y = startY + box.paddingY;
-    for (const { text, continuation } of slice) {
+    for (const { text, sourceCells, continuation } of slice) {
       if (continuation) drawContinuation(doc, theme, textX, y + lh / 2);
       // Passing width would enable PDFKit’s own wrapper even with lineBreak disabled.
-      doc.text(text, textX, y, { lineBreak: false });
+      if (sourceCells) drawCodeLine(doc, text, sourceCells, textX, y);
+      else doc.text(text, textX, y, { lineBreak: false });
       y += lh;
     }
     if (slice.some((line) => line.continuation)) drawWrapLegend(doc, theme);
