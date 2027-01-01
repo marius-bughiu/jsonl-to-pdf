@@ -51,6 +51,12 @@ export interface ClaudeLine {
   agentId?: string;
 }
 
+// Claude also writes automatic recaps as user messages. Their wording can
+// appear verbatim in a real prompt, so only the record flag distinguishes them.
+function userContentRole(record: ClaudeLine) {
+  return record.isCompactSummary === true ? "automatic summary" : "user";
+}
+
 // Titles can be appended at any point in a session. Discovery and full
 // exports must resolve the same records, independently of agent detection.
 export class ClaudeTitle {
@@ -64,6 +70,7 @@ export class ClaudeTitle {
       return;
     }
     if (this.firstUserMessage || record.isSidechain || record.message?.role !== "user") return;
+    if (userContentRole(record) !== "user") return;
     const content = record.message.content;
     if (typeof content === "string") {
       this.firstUserMessage = content.trim() || undefined;
@@ -124,7 +131,7 @@ export const claudeCodeAdapter: Adapter = {
 function splitToolResults(conv: NormalizedConversation) {
   const turns: Turn[] = [];
   for (const turn of conv.turns) {
-    if (turn.role !== "user") {
+    if (turn.role !== "user" && turn.role !== "automatic summary") {
       for (const block of turn.blocks) {
         if (block.kind === "subagent") splitToolResults(block.conversation);
       }
@@ -134,7 +141,7 @@ function splitToolResults(conv: NormalizedConversation) {
 
     let current: Turn | undefined;
     for (const block of turn.blocks) {
-      const role = block.kind === "toolResult" ? "system" : "user";
+      const role = block.kind === "toolResult" ? "system" : turn.role;
       if (current?.role !== role) {
         current = { ...turn, role, blocks: [] };
         turns.push(current);
@@ -547,7 +554,7 @@ async function loadClaudeCode(
         blocks.push({ kind: "text", text });
       }
       if (blocks.length > 0) {
-        turns.push({ role: "user", blocks, timestamp, uuid });
+        turns.push({ role: userContentRole(v), blocks, timestamp, uuid });
       }
       continue;
     }

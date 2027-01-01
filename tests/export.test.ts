@@ -164,7 +164,7 @@ function checkContents(pdf: Buffer, roles: string[], messageCount = 0) {
   const messages = Array.from({ length: messageCount }, (_, i) => `Message ${i + 1}`);
   const labels = [...turns, ...messages];
   assert.equal(destinations.size, labels.length);
-  const heading = /^(?:\d+\. (USER|ASSISTANT|SYSTEM|SUB-AGENTS)|Message \d+)$/;
+  const heading = /^(?:\d+\. (USER|ASSISTANT|SYSTEM|SUB-AGENTS|AUTOMATIC SUMMARY)|Message \d+)$/;
   for (const [i, { lines }] of pages.entries()) {
     if (messageCount && i < firstBody) assert.equal(lines[1].text, "Turn 1");
     const footer = lines.at(-1)!;
@@ -1684,6 +1684,34 @@ test("picker opens only the chosen project, filters without rereading and export
     assert.match(result.prompts[2].frame, /Daily review.*sample000.*\n.*Daily review.*sample001.*\n.*Topic 023/);
     assert.deepEqual(pageText(await readFile(join(dir, pdf))).match(/MARKER--P\d-J\d{3}/g), ["MARKER--P0-J00" + i]);
   }
+});
+
+test("picker and PDF use the question after an automatic summary as the title", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const project = join(projectsDir(dir), encodeProjectDir(dir));
+  await mkdir(project);
+  const file = join(project, "garden.jsonl");
+  const question = "Where is the gate?";
+  const recap = "The garden plan is ready.";
+  await writeFile(file, [
+    JSON.stringify({ type: "user", sessionId: "synthetic", isCompactSummary: true,
+      message: { role: "user", content: [{ type: "text", text: recap }] } }),
+    message("user", question),
+  ].join("\n"));
+
+  const picked = await terminal(dir, ["\r", "\r", "\r"], ["--no-subagents"]);
+  assert.ok(picked.prompts[2].frame.includes(question));
+  assert.doesNotMatch(picked.stdout + picked.stderr, /garden plan/);
+  const pdf = await readFile(join(dir, "Where_is_the_gate.pdf"));
+  assert.equal(property(pdf, "Title"), question);
+  assert.deepEqual(pageLines(pdf).slice(-4), ["AUTOMATIC SUMMARY", recap, "USER", question]);
+
+  const { stdout } = await convert(file, "--toc", "-o", "-");
+  const [body] = checkContents(stdout, ["AUTOMATIC SUMMARY", "USER"]);
+  assert.equal(body.lines[0].text, question);
+  assert.deepEqual(body.lines.slice(2, -1).map((line) => line.text), [
+    "1. AUTOMATIC SUMMARY", recap, "2. USER", question,
+  ]);
 });
 
 test("picker exports the session with the final title, even when another session used to have it", async (t) => {
