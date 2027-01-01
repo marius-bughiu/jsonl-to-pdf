@@ -51,10 +51,16 @@ export interface ClaudeLine {
   agentId?: string;
 }
 
-// Claude also writes automatic recaps as user messages. Their wording can
-// appear verbatim in a real prompt, so only the record flag distinguishes them.
-function userContentRole(record: ClaudeLine) {
-  return record.isCompactSummary === true ? "automatic summary" : "user";
+// Bookkeeping records can carry a copy of a message. Only a matching
+// conversation record can supply a turn or a fallback title.
+function messageRole(record: ClaudeLine) {
+  const { type, message } = record;
+  if ((type !== "user" && type !== "assistant") || message?.role !== type) return;
+  // A flagged user recap is an automatic summary even when also marked
+  // as metadata. Identical wording in an ordinary prompt belongs to the user.
+  if (record.isCompactSummary === true) return type === "user" ? "automatic summary" : undefined;
+  if (record.isMeta === true) return;
+  return type;
 }
 
 // Titles can be appended at any point in a session. Discovery and full
@@ -69,9 +75,8 @@ export class ClaudeTitle {
       if (title) this.latest = title;
       return;
     }
-    if (this.firstUserMessage || record.isSidechain || record.message?.role !== "user") return;
-    if (userContentRole(record) !== "user") return;
-    const content = record.message.content;
+    if (this.firstUserMessage || record.isSidechain || messageRole(record) !== "user") return;
+    const content = record.message?.content;
     if (typeof content === "string") {
       this.firstUserMessage = content.trim() || undefined;
     } else if (Array.isArray(content)) {
@@ -458,17 +463,18 @@ async function loadClaudeCode(
     }
 
     const msg = v.message;
-    if (!msg || (msg.role !== "assistant" && msg.role !== "user")) continue;
+    const role = messageRole(v);
+    if (!msg || !role) continue;
     if (typeof msg.content !== "string" && !Array.isArray(msg.content)) {
       skipped("unsupportedBlocks", line.lineNumber);
       continue;
     }
     sawMessage = true;
     const uuid = opts.only ? undefined : v.uuid && scrub(v.uuid);
+    const blocks: Block[] = [];
 
-    if (msg.role === "assistant") {
+    if (role === "assistant") {
       if (!model && msg.model) model = scrub(msg.model);
-      const blocks: Block[] = [];
       if (Array.isArray(msg.content)) {
         for (const cb of msg.content) {
           if (cb?.type === "text" && typeof cb.text === "string") {
@@ -520,14 +526,7 @@ async function loadClaudeCode(
         const text = scrub(msg.content);
         blocks.push({ kind: "text", text });
       }
-      if (blocks.length > 0) {
-        turns.push({ role: "assistant", blocks, timestamp, uuid });
-      }
-      continue;
-    }
-
-    if (msg.role === "user") {
-      const blocks: Block[] = [];
+    } else {
       if (Array.isArray(msg.content)) {
         for (const cb of msg.content) {
           if (cb?.type === "tool_result") {
@@ -553,10 +552,9 @@ async function loadClaudeCode(
         const text = scrub(msg.content);
         blocks.push({ kind: "text", text });
       }
-      if (blocks.length > 0) {
-        turns.push({ role: userContentRole(v), blocks, timestamp, uuid });
-      }
-      continue;
+    }
+    if (blocks.length > 0) {
+      turns.push({ role, blocks, timestamp, uuid });
     }
   }
 

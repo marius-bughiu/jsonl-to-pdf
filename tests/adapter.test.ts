@@ -197,6 +197,27 @@ test("user records group adjacent results separately from sibling images and tex
   assert.ok(conv.turns.slice(0, 4).every((t) => t.uuid === "mixed" && t.timestamp === timestamp));
 });
 
+test("full imports require matching conversation records, regardless of wording", async () => {
+  const prompt = { role: "user", content: [{ type: "text", text: "System header" }] };
+  const reply = { role: "assistant", content: "Progress update" };
+  const conv = await claudeCodeAdapter.load(execStream(
+    { message: prompt },
+    { type: "assistant", message: prompt },
+    { type: "user", message: reply },
+    { type: "progress", message: reply },
+    { type: "assistant", isMeta: true, message: reply },
+    { type: "user", isMeta: true, message: prompt },
+    { type: "user", isMeta: false, message: prompt },
+    { type: "assistant", message: reply },
+  ));
+  assert.equal(conv.title, "System header");
+  assert.deepEqual(conv.turns.map((turn) => [turn.role, turn.blocks]), [
+    ["user", [{ kind: "text", text: "System header" }]],
+    ["assistant", [{ kind: "text", text: "Progress update" }]],
+  ]);
+  assert.equal(conv.importLoss, undefined);
+});
+
 test("automatic summaries keep their text without claiming identical user prompts", async () => {
   const text = "This session is being continued from a previous conversation that ran out of context.";
   const prompt = { type: "user", message: { role: "user", content: text } };
@@ -206,9 +227,11 @@ test("automatic summaries keep their text without claiming identical user prompt
   for (const turn of conv.turns) assert.deepEqual(turn.blocks, [{ kind: "text", text }]);
   assert.equal(conv.title, text);
 
-  const alone = await claudeCodeAdapter.load(execStream(summary));
-  assert.equal(alone.title, "stdin");
-  assert.equal(alone.turns.length, 1);
+  for (const recap of [summary, { ...summary, isMeta: true }]) {
+    const alone = await claudeCodeAdapter.load(execStream(recap));
+    assert.equal(alone.title, "stdin");
+    assert.deepEqual(alone.turns.map((turn) => turn.role), ["automatic summary"]);
+  }
   const named = await claudeCodeAdapter.load(execStream(summary, prompt, { type: "ai-title", aiTitle: "Plan" }));
   assert.equal(named.title, "Plan");
 });
@@ -371,7 +394,11 @@ test("tool exclusions keep independent pairs in a stream with mixed session and 
     sessionId: id, agentId: id, type: "user",
     message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, content: id }] },
   });
-  const stream = execStream(call("a", "Bash"), call("b", "Read"), result("b"), result("a"));
+  const stream = execStream(
+    { ...call("b", "Read"), type: "progress" },
+    call("a", "Bash"), call("b", "Read"), result("b"), result("a"),
+    { ...result("unmatched"), type: "system" },
+  );
   const conv = await claudeCodeAdapter.load(stream, { excludeTools: new Set(["Bash"]) });
   assert.deepEqual(conv.turns.flatMap((t) => t.blocks), [
     { kind: "toolCall", id: "b", name: "Read", input: undefined },

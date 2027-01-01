@@ -1686,7 +1686,34 @@ test("picker opens only the chosen project, filters without rereading and export
   }
 });
 
-test("picker and PDF use the question after an automatic summary as the title", async (t) => {
+for (const type of ["system", "progress"]) {
+  test(`full exports ignore user-shaped ${type} records in titles, turns and bookmarks`, async (t) => {
+    const { dir, convert } = await fixture(t);
+    const content = (text: string) => type === "system" ? text : [{ type: "text", text }];
+    const question = "Where is the gate?";
+    const answer = "Beside the garden.";
+    const source = [
+      JSON.stringify({ type, sessionId: "synthetic", message: { role: "user", content: content("System header") } }),
+      message("user", content(question)),
+      message("assistant", content(answer)),
+    ].join("\n");
+    await writeFile(join(dir, "garden.jsonl"), source);
+    for (const input of ["garden.jsonl", "-"]) {
+      const run = convert("convert", input, "--toc", "-o", "-");
+      if (input === "-") run.child.stdin!.end(source);
+      const { stdout, stderr } = await run;
+      assert.equal(property(stdout, "Title"), question);
+      const [body] = checkContents(stdout, ["USER", "ASSISTANT"]);
+      assert.equal(body.lines[0].text, question);
+      assert.deepEqual(body.lines.slice(2, -1).map((line) => line.text), [
+        "1. USER", question, "2. ASSISTANT", answer,
+      ]);
+      assert.doesNotMatch(pageText(stdout) + stderr, /System header|Incomplete import/);
+    }
+  });
+}
+
+test("listing, picker and PDF use the question after metadata and an automatic summary as the title", async (t) => {
   const { dir, convert } = await fixture(t);
   const project = join(projectsDir(dir), encodeProjectDir(dir));
   await mkdir(project);
@@ -1694,14 +1721,18 @@ test("picker and PDF use the question after an automatic summary as the title", 
   const question = "Where is the gate?";
   const recap = "The garden plan is ready.";
   await writeFile(file, [
+    JSON.stringify({ type: "user", sessionId: "synthetic", isMeta: true,
+      message: { role: "user", content: "Session header" } }),
     JSON.stringify({ type: "user", sessionId: "synthetic", isCompactSummary: true,
       message: { role: "user", content: [{ type: "text", text: recap }] } }),
     message("user", question),
   ].join("\n"));
 
+  const listed = await convert("list", "--titles", "--json");
+  assert.equal(JSON.parse(listed.stdout.toString())[0].title, question);
   const picked = await terminal(dir, ["\r", "\r", "\r"], ["--no-subagents"]);
   assert.ok(picked.prompts[2].frame.includes(question));
-  assert.doesNotMatch(picked.stdout + picked.stderr, /garden plan/);
+  assert.doesNotMatch(picked.stdout + picked.stderr, /garden plan|Session header/);
   const pdf = await readFile(join(dir, "Where_is_the_gate.pdf"));
   assert.equal(property(pdf, "Title"), question);
   assert.deepEqual(pageLines(pdf).slice(-4), ["AUTOMATIC SUMMARY", recap, "USER", question]);
