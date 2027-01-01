@@ -148,15 +148,17 @@ function checkBookmarks(raw: string, firstPage: string, labels: string[], messag
 // writes the link actions in row order and the destination names in key order.
 function checkContents(pdf: Buffer, roles: string[], messageCount = 0) {
   const pages = pageLayout(pdf);
-  const { margin, width, height } = makeTheme(false).page;
+  const { page: { margin, width, height }, fontSize } = makeTheme(false);
   const firstBody = pages.findIndex(({ lines }) => lines[0]?.text !== "Table of contents");
   assert.ok(firstBody > 0);
   const rows: { label: string; page: number }[] = [];
   const starts: typeof rows = [];
   const raw = pdf.toString("latin1");
   const refs = Array.from(raw.matchAll(/(\d+) 0 obj\n<<\n\/Type \/Page\b/g), (m) => m[1]);
-  const destinations = new Map(Array.from(raw.matchAll(/\(([^()\n]+)\) \[(\d+) 0 R \/XYZ [\d.]+ ([\d.]+)/g),
-    (m) => [m[1], { ref: m[2], top: Number(m[3]) }]));
+  const destinations = new Map(Array.from(raw.matchAll(/\(([^()\n]+)\) \[(\d+) 0 R \/XYZ ([\d.]+) ([\d.]+) null\]/g),
+    (m) => [m[1], { ref: m[2], left: Number(m[3]), top: Number(m[4]) }]));
+  // Text matrices give baselines. Recover each heading's top using the embedded font.
+  const ascent = Number(raw.match(/\/FontName \/\w+\+PTSans-Bold\b[^>]*\/Ascent (\d+)/)?.[1]) / 1000;
   assert.equal(refs.length, pages.length);
   const turns = roles.map((role, i) => `${i + 1}. ${role}`);
   const messages = Array.from({ length: messageCount }, (_, i) => `Message ${i + 1}`);
@@ -188,7 +190,9 @@ function checkContents(pdf: Buffer, roles: string[], messageCount = 0) {
       } else {
         const target = destinations.get(line.text);
         assert.equal(target?.ref, refs[i]);
-        assert.ok(target && target.top > line.y && target.top < line.y + 12, `wrong position for ${line.text}`);
+        assert.equal(target?.left, margin, `wrong left edge for ${line.text}`);
+        const size = line.text.startsWith("Message ") ? fontSize.body : fontSize.small;
+        assert.ok(target && Math.abs(target.top - line.y - size * ascent) < 0.001, `wrong top for ${line.text}`);
         starts.push({ label: line.text, page: i + 1 });
       }
     }
@@ -586,6 +590,20 @@ test("embedded faces wrap long words and tool output, and review ignores private
   assert.equal(property(pdf, "Title"), "Conversation excerpt");
   assert.equal(pageText(pdf), "Conversation excerptturns: 1USERBucurești [redacted:github-token]" + "Ж".repeat(65));
 });
+
+for (const [mode, ...flags] of [["review"], ["convert"], ["convert", "--compact"]]) {
+  test(`${[mode, ...flags].join(" ")} --toc keeps the start of a numbered reply visible`, async (t) => {
+    const { dir, convert } = await fixture(t);
+    await writeFile(join(dir, "reply.jsonl"), message("assistant", "1. Wait."));
+    await convert(mode, "reply.jsonl", ...flags, "--toc", "-o", "reply.pdf");
+    const body = checkContents(await readFile(join(dir, "reply.pdf")), ["ASSISTANT"]);
+    assert.equal(body.length, 1);
+    const { margin } = makeTheme(false).page;
+    assert.deepEqual(body[0].lines.slice(-3, -1).map(({ text, x }) => [text, x]), [
+      ["1. ASSISTANT", margin + 6], ["1. Wait.", margin],
+    ]);
+  });
+}
 
 for (const [mode, marker] of [["convert", "- "], ["review", "1. "]] as const) {
   test(`${mode} keeps a list marker with the start of an oversized word across a page break`, async (t) => {
@@ -1996,6 +2014,10 @@ test("--toc targets both short Codex messages on the same page within one turn",
   assert.deepEqual(body[0].lines.slice(0, -1).map((l) => l.text), [
     "Assistant messages", "turns: 1", "1. ASSISTANT", "Message 1", "First", "Message 2", "[redacted:bearer]",
   ]);
+  const [, , role, firstLabel, firstReply, secondLabel, secondReply] = body[0].lines;
+  assert.ok(firstLabel.x > role.x && Math.abs(firstLabel.y - role.y) < 2);
+  const { margin } = makeTheme(false).page;
+  assert.deepEqual([role.x, firstReply.x, secondLabel.x, secondReply.x], [margin + 6, margin, margin, margin]);
   assert.doesNotMatch(pageText(stdout) + stdout.toString("latin1"), /HIDDEN|MARK|Fictional/);
 });
 

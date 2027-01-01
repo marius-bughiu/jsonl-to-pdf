@@ -44,24 +44,38 @@ function drawHeading(
   // If the leading whitespace cannot fit on a fresh page, keep just the heading and time together.
   ensureSpace(doc, theme, needed <= theme.page.height - theme.page.margin * 2 ? needed : heading);
   // Only now do we know which page will contain the heading.
-  let x = theme.page.margin + indent;
+  const bodyX = theme.page.margin + indent;
   const y = doc.y;
+
+  function drawLabel(text: string, x: number, top: number): void {
+    if (contents) {
+      // PDFKit's text destination follows the inset label and can hide the body at high zoom.
+      // @types/pdfkit omits addNamedDestination.
+      const pdf = doc as Doc & {
+        addNamedDestination(name: string, type: "XYZ", left: number, top: number, zoom: null): void;
+      };
+      pdf.addNamedDestination(text, "XYZ", bodyX, top, null);
+    }
+    doc.text(text, x, top, { lineBreak: false });
+  }
+
   // Share the first heading line with the role so it costs no extra body space.
+  let messageX = bodyX;
   if (!messageNumber || messageNumber === 1) {
     const text = contents ? contents.record(label) : label;
     const w = doc.widthOfString(text) + 12;
     doc.save();
-    doc.roundedRect(x, y, w, h, 3).fillOpacity(0.12).fill(fg).fillOpacity(1);
+    doc.roundedRect(bodyX, y, w, h, 3).fillOpacity(0.12).fill(fg).fillOpacity(1);
     doc.restore();
     doc.font(fonts.bodyBold).fontSize(theme.fontSize.small).fillColor(fg);
-    doc.text(text, x + 6, y + 3, { lineBreak: false, destination: contents ? text : undefined });
-    x += w + 8;
+    drawLabel(text, bodyX + 6, y + 3);
+    messageX += w + 8;
   }
   if (messageNumber) {
     const text = `Message ${messageNumber}`;
     contents?.recordMessage(text);
-    doc.fontSize(theme.fontSize.body).fillColor(palette.accent)
-      .text(text, x, y + 2, { lineBreak: false, destination: contents ? text : undefined });
+    doc.fontSize(theme.fontSize.body).fillColor(palette.accent);
+    drawLabel(text, messageX, y + 2);
   }
   doc.y = y + h + 4;
   return y;

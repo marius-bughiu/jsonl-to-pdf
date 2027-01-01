@@ -38,8 +38,7 @@ export function reserveContents(doc: Doc, theme: Theme, conv: NormalizedConversa
 
   function addEntry(parent: PDFKit.PDFOutline, label: string) {
     entries.push({ label, page: doc.bufferedPageRange().count });
-    // Both the printed link and bookmark use the heading's exact position,
-    // even when several headings share a page.
+    // The printed link and bookmark share the named destination set by drawHeading.
     const item = parent.addItem(label, { expanded: true }) as Bookmark;
     item.outlineData.Dest = item.outlineData.Title;
     return item;
