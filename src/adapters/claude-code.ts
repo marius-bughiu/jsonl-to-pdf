@@ -147,7 +147,8 @@ function splitToolResults(conv: NormalizedConversation) {
 
 // Block identity survives masking, even when the displayed IDs or names collide.
 type ToolScope = Pick<ClaudeLine, "sessionId" | "agentId">;
-type OriginalTools = Map<Block, ToolScope & { id?: string; name?: string; child?: Block }>;
+type ToolBlock = Extract<Block, { kind: "toolCall" | "toolResult" }>;
+type OriginalTools = Map<ToolBlock, ToolScope & { id?: string; name?: string; child?: Block }>;
 
 interface LoadState {
   files: number;
@@ -173,17 +174,47 @@ export class ToolFilterError extends Error {}
 
 // Accumulate both IDs across the call and all its results, in any record order.
 // A call without metadata cannot bridge results from two different sessions.
-function checkToolScope(group: ToolScope, record: ToolScope) {
+function mergeToolScope(group: ToolScope, record: ToolScope): string | undefined {
   for (const key of ["sessionId", "agentId"] as const) {
     const value = record[key];
     if (value == null || value === "") continue;
     if (typeof value !== "string" || !value.trim()) {
-      throw new ToolFilterError(`Invalid ${key} on a tool call or result.`);
+      return `Invalid ${key} on a tool call or result.`;
     }
     if (group[key] !== undefined && group[key] !== value) {
-      throw new ToolFilterError(`Conflicting ${key} values for one tool call and its results.`);
+      return `Conflicting ${key} values for one tool call and its results.`;
     }
     group[key] = value;
+  }
+  return undefined;
+}
+
+// Unfiltered logs can be incomplete. A duplicate call or a late scope conflict
+// invalidates just that ID, including any results seen before the call.
+function numberToolPairs(tools: OriginalTools) {
+  const calls = new Map<string, ToolScope & { blocks: ToolBlock[] } | null>();
+  let callCount = 0;
+  for (const [block, { id, name }] of tools) {
+    if (block.kind !== "toolCall") continue;
+    callCount++;
+    if (typeof id !== "string" || !id.trim()) continue;
+    const valid = !calls.has(id) && typeof name === "string" && name.trim();
+    calls.set(id, valid ? { blocks: [] } : null);
+  }
+  // Keep the existing plain headings when there's only one visible call.
+  if (callCount < 2) return;
+  for (const [block, tool] of tools) {
+    if (!tool.id) continue;
+    const call = calls.get(tool.id);
+    if (!call) continue;
+    if (mergeToolScope(call, tool)) calls.set(tool.id, null);
+    else call.blocks.push(block);
+  }
+  let number = 0;
+  for (const call of calls.values()) {
+    if (!call) continue;
+    number++;
+    for (const block of call.blocks) block.callNumber = number;
   }
 }
 
@@ -207,7 +238,7 @@ function filterTurns(root: NormalizedConversation, opts: AdapterOptions, tools: 
         }
         if (calls.has(id)) throw new ToolFilterError("Duplicate tool call ID in one transcript.");
         const omit = names.has(name);
-        calls.set(id, { omit, number: only === "assistant" && !omit ? ++callNumber : undefined });
+        calls.set(id, { omit, number: !omit ? ++callNumber : undefined });
         if (child && omit) excludedChildren.add(child);
       }
     }
@@ -219,9 +250,10 @@ function filterTurns(root: NormalizedConversation, opts: AdapterOptions, tools: 
         if (!call) {
           throw new ToolFilterError("A tool result has no matching call in its transcript.");
         }
-        checkToolScope(call, tool);
+        const error = mergeToolScope(call, tool);
+        if (error) throw new ToolFilterError(error);
         if (!call.omit) {
-          if (call.number) block.callNumber = call.number;
+          if (only === "assistant" || callNumber > 1) block.callNumber = call.number;
           return only !== "user";
         }
         if (block.kind === "toolCall") counts.calls++;
@@ -282,6 +314,8 @@ async function loadClaudeCode(
   const includeThinking = !review && (opts.includeThinking ?? true);
   const doRedact = review || opts.redact;
   const scrub = (s: string) => doRedact && typeof s === "string" ? redact(s) : s;
+  // Filters need the whole tree. Otherwise resolve and discard raw IDs per file.
+  const tools: OriginalTools = state.tools ?? new Map();
 
   function toolResult(cb: AnyContentBlock, record: ClaudeLine): Block {
     // Keep nested content opaque, even if a tool quotes another message.
@@ -291,7 +325,7 @@ async function loadClaudeCode(
       output: scrub(stringifyToolResult(cb.content)),
       isError: cb.is_error === true,
     };
-    state.tools?.set(result, { id: cb.tool_use_id, sessionId: record.sessionId, agentId: record.agentId });
+    tools.set(result, { id: cb.tool_use_id, sessionId: record.sessionId, agentId: record.agentId });
     return result;
   }
 
@@ -311,7 +345,7 @@ async function loadClaudeCode(
   // Match exact, unredacted descriptions within this parent only. A second
   // child or call makes a description ambiguous (null) for the entire file.
   type Subagent = Extract<Block, { kind: "subagent" }>;
-  const candidates = new Map<string, { child: Subagent; call?: Block } | null>();
+  const candidates = new Map<string, { child: Subagent; call?: ToolBlock } | null>();
   const unassigned = new Set<Subagent>();
   if (includeSubagents && subagentsDir && existsSync(subagentsDir)) {
     const subagentEntries = await readdir(subagentsDir).catch(() => [] as string[]);
@@ -448,7 +482,7 @@ async function loadClaudeCode(
             const name = scrub(cb.name ?? "tool");
             const input = doRedact ? redactDeep(cb.input) : cb.input;
             const call: Block = { kind: "toolCall", id, name, input };
-            state.tools?.set(call, { id: cb.id, name: cb.name, sessionId: v.sessionId, agentId: v.agentId });
+            tools.set(call, { id: cb.id, name: cb.name, sessionId: v.sessionId, agentId: v.agentId });
             blocks.push(call);
             if (
               candidates.size && (name === "Task" || name === "Agent") &&
@@ -518,6 +552,8 @@ async function loadClaudeCode(
       continue;
     }
   }
+
+  if (!state.tools) numberToolPairs(tools);
 
   // A later turn can invalidate an earlier match. Attach by block identity
   // only after seeing every call, even if IDs or masked descriptions collide.

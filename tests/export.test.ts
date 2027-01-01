@@ -2615,6 +2615,94 @@ function result(tool_use_id: string, content: string, is_error = false) {
   return { type: "tool_result", tool_use_id, content, is_error };
 }
 
+for (const flags of [[], ["--redact", "--compact"], ["--redact", "--toc", "--exclude-tool=Edit"]]) {
+  test(`full PDFs link parallel reads in completion order (${flags.join(" ") || "default"})`, async (t) => {
+    const { dir, convert } = await fixture(t);
+    // Both IDs have the same display mask. Swap only the result references.
+    const maple = "ghp_" + "A".repeat(26);
+    const oak = "ghp_" + "B".repeat(26);
+    const excluded = flags.includes("--exclude-tool=Edit");
+    for (const reversed of [true, false]) {
+      await writeFile(join(dir, "trees.jsonl"), [
+        message("assistant", [
+          tool(maple, "Read", "maple.csv"), ...(excluded ? [tool("hidden", "Edit", "DROP")] : []),
+          tool(oak, "Read", "oak.csv"),
+        ]),
+        message("user", [
+          result(reversed ? oak : maple, "Twelve"), ...(excluded ? [result("hidden", "DROP")] : []),
+          result(reversed ? maple : oak, "Thirty-four"),
+        ]),
+      ].join("\n"));
+      const { stdout, stderr } = await convert("trees.jsonl", ...flags, "-o", "-");
+      const toc = flags.includes("--toc");
+      const pages = toc ? checkContents(stdout, ["ASSISTANT", "SYSTEM"]) : pageLayout(stdout);
+      const lines = pages.flatMap((page) => page.lines.map((l) => l.text));
+      assert.doesNotMatch(lines.join("") + stdout.toString("latin1") + stderr, /ghp_|DROP|redacted:/);
+      assert.deepEqual(lines.slice(lines.indexOf(toc ? "1. ASSISTANT" : "ASSISTANT")), [
+        toc ? "1. ASSISTANT" : "ASSISTANT",
+        "Tool: Read · #1", "maple.csv", "Tool: Read · #2", "oak.csv",
+        toc ? "2. SYSTEM" : "SYSTEM",
+        reversed ? "Result · #2" : "Result · #1", "Twelve",
+        reversed ? "Result · #1" : "Result · #2", "Thirty-four",
+        ...(toc ? ["Page 2 of 2"] : []),
+      ]);
+    }
+  });
+}
+
+test("full PDFs leave uncertain references plain without losing independent matches", async (t) => {
+  const { convert } = await fixture(t);
+  const pipe = convert("-", "--redact", "-o", "-");
+  pipe.child.stdin!.end([
+    message("user", [result("b", "Early"), result("unknown", "Orphan")]),
+    message("assistant", [
+      tool("a", "Read", "First"), tool("duplicate", "Read"), tool("b", "Read", "Second"),
+      tool(" ", "Legacy"), tool("conflict", "Search"),
+    ]),
+    message("user", [
+      result("duplicate", "Ambiguous"), result("a", "OK"), result(" ", "Blank"),
+      result("conflict", "Initially plausible"), result("b", "Retry", true),
+    ]),
+    message("assistant", [tool("duplicate", "Write")]),
+    JSON.stringify({ type: "user", sessionId: "other", message: { role: "user", content: [
+      result("conflict", "Different session"),
+    ] } }),
+  ].join("\n"));
+  const { stdout } = await pipe;
+  assert.deepEqual(pageLines(stdout).slice(2), [
+    "SYSTEM", "Result · #2", "Early", "Result", "Orphan",
+    "ASSISTANT", "Tool: Read · #1", "First", "Tool: Read", "Tool: Read · #2", "Second",
+    "Tool: Legacy", "Tool: Search", "SYSTEM", "Result", "Ambiguous", "Result · #1", "OK",
+    "Result", "Blank", "Result", "Initially plausible", "Result (error) · #2", "Retry",
+    "ASSISTANT", "Tool: Write", "SYSTEM", "Result", "Different session",
+  ]);
+});
+
+test("full PDFs resolve reused IDs only within each transcript", async (t) => {
+  const { dir, convert } = await fixture(t);
+  const parent = join(dir, "trees");
+  await writeFile(parent + ".jsonl", [
+    message("assistant", [tool("shared", "Read"), { ...tool("launcher", "Task"), input: { description: "Inspect" } }]),
+    message("user", [result("shared", "Parent"), result("child", "Orphan")]),
+  ].join("\n"));
+  await childTranscript(parent, "branch", "Inspect",
+    message("assistant", [tool("child", "List"), tool("shared", "Read")]),
+    message("user", [result("shared", "Child"), result("child", "Files"), result("launcher", "Unmatched")]),
+  );
+  const child = [
+    "Tool: List · #1", "Tool: Read · #2", "Result · #2", "Child", "Result · #1", "Files", "Result", "Unmatched",
+  ];
+  const results = ["Result · #1", "Parent", "Result", "Orphan"];
+  for (const mode of ["inline", "appendix"]) {
+    const { stdout } = await convert("trees.jsonl", "--subagents-mode", mode, "--toc", "-o", "-");
+    const pages = checkContents(stdout, ["ASSISTANT", "SYSTEM"]);
+    const lines = pages.flatMap((p) => p.lines.map((l) => l.text));
+    assert.deepEqual(lines.filter((l) => /^(Tool:|Result|Parent|Orphan|Child|Files|Unmatched)/.test(l)), [
+      "Tool: Read · #1", "Tool: Task · #2", ...(mode === "inline" ? [...child, ...results] : [...results, ...child]),
+    ]);
+  }
+});
+
 test("mixed user messages number visible role changes after tool exclusion", async (t) => {
   const { dir, convert } = await fixture(t);
   const text = (value: string) => ({ type: "text", text: value });
@@ -2630,9 +2718,9 @@ test("mixed user messages number visible role changes after tool exclusion", asy
   const roles = ["USER", "ASSISTANT", "USER", "SYSTEM", "USER", "SYSTEM", "USER"];
   const body = checkContents(full.stdout, roles);
   assert.deepEqual(body[0].lines.slice(2, -1).map((l) => l.text), [
-    "1. USER", "Start", "2. ASSISTANT", "Checking", "Tool: Read", "Tool: Find",
-    "3. USER", "Before", "4. SYSTEM", "Result", "First", "5. USER", "Between",
-    "6. SYSTEM", "Result (error)", "Second", "7. USER", "After",
+    "1. USER", "Start", "2. ASSISTANT", "Checking", "Tool: Read · #1", "Tool: Find · #2",
+    "3. USER", "Before", "4. SYSTEM", "Result · #1", "First", "5. USER", "Between",
+    "6. SYSTEM", "Result (error) · #2", "Second", "7. USER", "After",
   ]);
   const partial = await convert("mixed.jsonl", "--exclude-tool=Read", ...flags);
   checkContents(partial.stdout, ["USER", "ASSISTANT", "USER", "SYSTEM", "USER"]);
@@ -2766,7 +2854,7 @@ test("--exclude-tool uses each child's IDs and omits only the matched launcher's
     const text = pageText(stdout);
     assert.doesNotMatch(text, /DROP|Trip|Island|Tool: Task|Tool: Bash|Unassigned/);
     assert.match(text, /3 calls.*3 results.*1 sub-agent/);
-    assert.match(text, /SYSTEMResultKEEPCHILDUSERChild prompt/);
+    assert.match(text, /Tool: Read · #1Tool: Agent · #2.*SYSTEMResult · #1KEEPCHILDUSERChild prompt/);
     for (const marker of ["KEEPCHILD", "KEEPAGENT", "KEEPGRANDCHILD"]) {
       assert.equal(text.split(marker).length, 2);
     }
