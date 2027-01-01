@@ -16,7 +16,7 @@ export type Block =
   | { kind: "custom"; adapterId: string; data: unknown };
 
 export type Speaker = "user" | "assistant";
-export type Role = Speaker | "system" | "sub-agents";
+export type Role = Speaker | "system" | "automatic summary" | "sub-agents";
 
 export interface Turn {
   role: Role;

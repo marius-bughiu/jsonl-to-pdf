@@ -197,6 +197,22 @@ test("user records group adjacent results separately from sibling images and tex
   assert.ok(conv.turns.slice(0, 4).every((t) => t.uuid === "mixed" && t.timestamp === timestamp));
 });
 
+test("automatic summaries keep their text without claiming identical user prompts", async () => {
+  const text = "This session is being continued from a previous conversation that ran out of context.";
+  const prompt = { type: "user", message: { role: "user", content: text } };
+  const summary = { ...prompt, isCompactSummary: true };
+  const conv = await claudeCodeAdapter.load(execStream(summary, prompt, { ...prompt, isCompactSummary: false }));
+  assert.deepEqual(conv.turns.map((turn) => turn.role), ["automatic summary", "user", "user"]);
+  for (const turn of conv.turns) assert.deepEqual(turn.blocks, [{ kind: "text", text }]);
+  assert.equal(conv.title, text);
+
+  const alone = await claudeCodeAdapter.load(execStream(summary));
+  assert.equal(alone.title, "stdin");
+  assert.equal(alone.turns.length, 1);
+  const named = await claudeCodeAdapter.load(execStream(summary, prompt, { type: "ai-title", aiTitle: "Plan" }));
+  assert.equal(named.title, "Plan");
+});
+
 test("tool exclusions match original names and IDs without retaining them in masked output", async () => {
   const first = "ghp_" + "A".repeat(26);
   const second = "ghp_" + "B".repeat(26);
@@ -311,6 +327,7 @@ test("title fallback uses the first nonblank main user text and keeps summaries 
   const records = [
     { type: "ai-title", aiTitle: " \n " },
     { type: "user", isSidechain: true, message: { role: "user", content: "Child" } },
+    { type: "user", isCompactSummary: true, message: { role: "user", content: "Recap" } },
     { type: "user", message: { role: "user", content: [
       null, { type: "text", text: " " }, { type: "tool_result", content: "Tool" },
       { type: "text", text }, { type: "text", text: "Other" },
@@ -319,6 +336,7 @@ test("title fallback uses the first nonblank main user text and keeps summaries 
   ];
   await writeFile(path, records.map((r) => JSON.stringify(r)).join("\n"));
   const [session] = await listSessions({ root, withTitles: true });
+  assert.equal((await deriveTitle(path)).firstUserMessage, text);
   assert.equal(session.title, text.slice(0, 99) + "…");
   assert.equal(session.title, (await claudeCodeAdapter.load(path)).title);
   assert.equal(session.sessionId, "stable-id");
